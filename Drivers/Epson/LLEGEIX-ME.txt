@@ -1,0 +1,5 @@
+﻿Controlador genèric de Epson: Epson Universal Print Driver (PCL)
+Pàgina de descàrrega: https://epson.com/faq/SPT_C11CG03201~faq-00004c3-wfc5710_5790
+
+Descarrega el paquet de Windows 64 bits i descomprimeix-lo dins aquesta carpeta
+(amb 7-Zip si és un .exe o .zip). L'aplicació busca els fitxers .inf a qualsevol subcarpeta.

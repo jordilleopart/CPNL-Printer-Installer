@@ -1,0 +1,5 @@
+﻿Controlador genèric de Lexmark: Lexmark Universal Print Driver v2, PCL XL
+Pàgina de descàrrega: https://www.lexmark.com/en_gb/support/universal-print-driver.html
+
+Descarrega el paquet de Windows 64 bits i descomprimeix-lo dins aquesta carpeta
+(amb 7-Zip si és un .exe o .zip). L'aplicació busca els fitxers .inf a qualsevol subcarpeta.

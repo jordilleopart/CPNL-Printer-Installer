@@ -1,0 +1,5 @@
+﻿Controlador genèric de Canon: Canon Generic Plus PCL6
+Pàgina de descàrrega: https://tw.canon/en/support/0101228401
+
+Descarrega el paquet de Windows 64 bits i descomprimeix-lo dins aquesta carpeta
+(amb 7-Zip si és un .exe o .zip). L'aplicació busca els fitxers .inf a qualsevol subcarpeta.

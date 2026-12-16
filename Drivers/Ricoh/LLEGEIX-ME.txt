@@ -1,0 +1,5 @@
+﻿Controlador genèric de Ricoh: Ricoh PCL6 Driver for Universal Print
+Pàgina de descàrrega: https://support.ricoh.com/bb/html/dr_ut_e/sav/model/mpc60/mpc60en.htm
+
+Descarrega el paquet de Windows 64 bits i descomprimeix-lo dins aquesta carpeta
+(amb 7-Zip si és un .exe o .zip). L'aplicació busca els fitxers .inf a qualsevol subcarpeta.

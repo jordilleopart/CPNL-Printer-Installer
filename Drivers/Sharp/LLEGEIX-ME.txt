@@ -1,0 +1,5 @@
+﻿Controlador genèric de Sharp: SHARP UD3 (Universal Driver), versió PCL6
+Pàgina de descàrrega: https://global.sharp/products/copier/info/info_ms_universal_print.html
+
+Descarrega el paquet de Windows 64 bits i descomprimeix-lo dins aquesta carpeta
+(amb 7-Zip si és un .exe o .zip). L'aplicació busca els fitxers .inf a qualsevol subcarpeta.

@@ -1,0 +1,1789 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Impressores CPNL: afegeix i esborra impressores TCP/IP a partir de GLPI.
+
+.DESCRIPTION
+    Aplicació PowerShell amb finestra (WPF), amb l'aspecte de SIS Plan. Tot en un sol fitxer.
+    - Llista les impressores de GLPI agrupades per ubicació, amb cerca (ubicació, nom, model, IP),
+      filtre per ubicació i per marca.
+    - Instal·la les seleccionades: controlador genèric de la marca (si cal, des de drivers\<MARCA> amb
+      pnputil), port Standard TCP/IP i impressora. A les Sharp de la família BP tria el controlador del
+      model i deixa "Només retenir" + "Nom d'usuari" amb el codi de l'usuari.
+    - Mostra les impressores de l'equip, permet esborrar-les i corregir el controlador de les Sharp.
+    - Mostra l'estat dels controladors genèrics de cada marca.
+    - Registra cada acció a %ProgramData%\CPNLImpressores\registre.log.
+    Si no s'executa com a administrador, es torna a obrir elevada (UAC). També es pot elevar amb una
+    regla d'Endpoint Privilege Management (EPM) d'Intune per a aquest .ps1 signat.
+    La configuració va incrustada més avall; config.json pot sobreescriure'n una part.
+    Les variables d'entorn GLPI tenen prioritat sobre config.json.
+
+.NOTES
+    Autor: Víctor Ferrusola Jordà
+    Data creació: 26/11/2026
+    Versió: 2.0.0
+    Categoria: Aplicacions
+    Etiquetes: Impressores, Controladors, TCP/IP, Sharp, WPF, PowerShell
+    Mòduls: PrintManagement (inclòs a Windows)
+#>
+$ErrorActionPreference = 'Stop'
+$Carpeta = $PSScriptRoot
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xaml
+
+# ============================================================ CONFIGURACIÓ ==
+$ConfigIncrustada = @'
+{
+  "titol": "Impressores CPNL",
+  "glpi": {
+    "baseUrl": "",
+    "userToken": "",
+    "appToken": "",
+    "pageSize": 50
+  },
+  "carpetaControladors": "drivers",
+  "requereixSignatura": false,
+  "prefixPort": "IP_",
+  "minutsInactivitat": 3,
+
+  "modelsNoValids": ["Sense resposta", "Model no trobat", "Model il", "Model ilÂ"],
+
+  "sinonims": {
+    "cnlb": "cnl de barcelona"
+  },
+
+  "impressoresDeSistema": [
+    "Microsoft Print to PDF",
+    "Microsoft XPS Document Writer",
+    "Fax",
+    "OneNote*",
+    "Send To OneNote*",
+    "Adobe PDF"
+  ],
+
+  "marques": [
+    {
+      "clau": "SHARP",
+      "nom": "Sharp",
+      "detectar": ["sharp"],
+      "controladors": ["SHARP UD3*", "SHARP BP-70C31 PCL6", "SHARP BP-* PCL6", "SHARP * PCL6"],
+      "patroModel": "BP-[A-Z0-9]+",
+      "controladorPerModel": "SHARP {model} PCL6",
+      "retencio": {
+        "descripcio": "Només retenir + Nom d'usuari activat (preferències del controlador SHARP PCL6 família BP)",
+        "dmDriverExtra": 4872,
+        "offsetSignatura": 248,
+        "signatura": "SU3E",
+        "offsetFlags": 640,
+        "mascaraFlags": 72,
+        "offsetMode": 642,
+        "valorMode": 2
+      },
+      "descarrega": "https://global.sharp/restricted/print/search/detail/018126/download.html?view=3",
+      "nota": "SHARP PCL6 de la família BP (un paquet per a tots els models BP; es tria el del model de GLPI)"
+    },
+    {
+      "clau": "HP",
+      "nom": "HP",
+      "detectar": ["\\bhp\\b", "laserjet", "officejet", "hewlett"],
+      "controladors": ["HP Universal Printing PCL 6*", "HP Universal Printing PCL6*", "HP Smart Universal Printing*"],
+      "descarrega": "https://www.hp.com/go/upd",
+      "nota": "HP Universal Print Driver (UPD) PCL 6"
+    },
+    {
+      "clau": "EPSON",
+      "nom": "Epson",
+      "detectar": ["epson"],
+      "controladors": ["EPSON Universal Print Driver*", "EPSON Universal*"],
+      "descarrega": "https://www.epson.eu/support?productID=27716",
+      "nota": "Epson Universal Print Driver (PCL)"
+    },
+    {
+      "clau": "LEXMARK",
+      "nom": "Lexmark",
+      "detectar": ["lexmark"],
+      "controladors": ["Lexmark Universal v2 XL*", "Lexmark Universal v4 XL*", "Lexmark Universal*XL*"],
+      "descarrega": "https://www.lexmark.com/en_gb/support/universal-print-driver.html",
+      "nota": "Lexmark Universal Print Driver v2, PCL XL"
+    },
+    {
+      "clau": "CANON",
+      "nom": "Canon",
+      "detectar": ["canon", "imagerunner", "\\bi-?sensys\\b"],
+      "controladors": ["Canon Generic Plus PCL6*", "Canon Generic Plus UFR II*", "Canon Generic PCL6*"],
+      "descarrega": "https://tw.canon/en/support/0101228401",
+      "nota": "Canon Generic Plus PCL6"
+    },
+    {
+      "clau": "RICOH",
+      "nom": "Ricoh",
+      "detectar": ["ricoh"],
+      "controladors": ["PCL6 Driver for Universal Print*", "RICOH PCL6 UniversalDriver*", "RICOH PCL6 V4 UniversalDriver*"],
+      "descarrega": "https://support.ricoh.com/bb/html/dr_ut_e/sav/model/mpc60/mpc60en.htm",
+      "nota": "Ricoh PCL6 Driver for Universal Print"
+    }
+  ]
+}
+'@
+$fitxerConfig = Join-Path $Carpeta 'config.json'
+function Merge-Config($Defaults, $Overrides) {
+    if ($Overrides -isnot [System.Management.Automation.PSCustomObject]) {
+        throw "El fitxer config.json ha de contenir un objecte JSON."
+    }
+    foreach ($property in $Overrides.PSObject.Properties) {
+        if ($property.Name -eq 'glpi') {
+            if ($property.Value -isnot [System.Management.Automation.PSCustomObject]) {
+                throw "La configuració 'glpi' de config.json ha de ser un objecte JSON."
+            }
+            foreach ($setting in $property.Value.PSObject.Properties) {
+                $Defaults.glpi | Add-Member -MemberType NoteProperty -Name $setting.Name -Value $setting.Value -Force
+            }
+        }
+        else {
+            $Defaults | Add-Member -MemberType NoteProperty -Name $property.Name -Value $property.Value -Force
+        }
+    }
+    return $Defaults
+}
+
+$Config = $ConfigIncrustada | ConvertFrom-Json
+if (Test-Path -LiteralPath $fitxerConfig) {
+    $Overrides = Get-Content -LiteralPath $fitxerConfig -Raw -Encoding UTF8 | ConvertFrom-Json
+    $Config = Merge-Config -Defaults $Config -Overrides $Overrides
+}
+
+function Resoldre-Ruta([string]$Ruta) {
+    if ([System.IO.Path]::IsPathRooted($Ruta)) { return $Ruta.TrimEnd('\') }
+    return (Join-Path $Carpeta $Ruta).TrimEnd('\')
+}
+$GlpiBaseUrl = if (-not [string]::IsNullOrWhiteSpace($env:GLPI_BASE_URL)) { $env:GLPI_BASE_URL.TrimEnd('/') } else { [string]$Config.glpi.baseUrl }
+$GlpiUserToken = if (-not [string]::IsNullOrWhiteSpace($env:GLPI_USER_TOKEN)) { $env:GLPI_USER_TOKEN.Trim() } else { [string]$Config.glpi.userToken }
+$GlpiAppToken = if (-not [string]::IsNullOrWhiteSpace($env:GLPI_APP_TOKEN)) { $env:GLPI_APP_TOKEN.Trim() } else { [string]$Config.glpi.appToken }
+$GlpiPageSize = 50
+if ($Config.glpi.pageSize -and [int]$Config.glpi.pageSize -gt 0) { $GlpiPageSize = [Math]::Min([int]$Config.glpi.pageSize, 990) }
+$Controladors = Resoldre-Ruta $Config.carpetaControladors
+
+# =============================================================== ELEVACIÓ ==
+$identitat = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+$esAdmin = (New-Object System.Security.Principal.WindowsPrincipal $identitat).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $esAdmin) {
+    try {
+        $politica = $(if ($Config.requereixSignatura) { 'AllSigned' } else { 'Bypass' })
+        $arguments = '-NoProfile -ExecutionPolicy {0} -STA -WindowStyle Hidden -File "{1}"' -f $politica, $PSCommandPath
+        Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $arguments -Verb RunAs | Out-Null
+    } catch {
+        $text = $_.Exception.Message
+        if ($_.Exception -is [System.ComponentModel.Win32Exception] -or $text -match 'cancel') { $text = "No s'ha obtingut el permís d'administrador (s'ha cancel·lat el UAC?)." }
+        [System.Windows.MessageBox]::Show($text, 'Impressores CPNL', 'OK', 'Warning') | Out-Null
+    }
+    exit
+}
+
+# Usuari que té la sessió oberta (pot ser diferent del compte que ha elevat).
+$Usuari = $identitat.Name
+$UsuariSid = $identitat.User.Value
+try {
+    $sessio = (Get-Process -Id $PID).SessionId
+    $explorer = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" | Where-Object { $_.SessionId -eq $sessio } | Select-Object -First 1
+    if ($explorer) {
+        $propietari = Invoke-CimMethod -InputObject $explorer -MethodName GetOwner
+        $sidProp = Invoke-CimMethod -InputObject $explorer -MethodName GetOwnerSid
+        if ($sidProp.Sid) { $UsuariSid = $sidProp.Sid; $Usuari = '{0}\{1}' -f $propietari.Domain, $propietari.User }
+    }
+} catch { }
+
+# ================================================================ LÒGICA ==
+# ---------------------------------------------------------------- registre --
+$CarpetaRegistre = Join-Path $env:ProgramData 'CPNLImpressores'
+New-Item -ItemType Directory -Force -Path $CarpetaRegistre | Out-Null
+$FitxerRegistre = Join-Path $CarpetaRegistre 'registre.log'
+
+function Escriure-Registre([string]$Text) {
+    $linia = '{0:yyyy-MM-dd HH:mm:ss}  [{1} | admin: {2}\{3}]  {4}' -f (Get-Date), $Usuari, $env:USERDOMAIN, $env:USERNAME, $Text
+    try { Add-Content -LiteralPath $FitxerRegistre -Value $linia -Encoding UTF8 } catch { }
+}
+
+# ------------------------------------------------------------ arquitectura --
+
+$Arq = $env:PROCESSOR_ARCHITECTURE
+if ($env:PROCESSOR_ARCHITEW6432) { $Arq = $env:PROCESSOR_ARCHITEW6432 }
+$EntornNatiu = @{ 'AMD64' = 'Windows x64'; 'ARM64' = 'Windows ARM64'; 'x86' = 'Windows NT x86' }[$Arq]
+$SeccioInf   = @{ 'AMD64' = 'NTamd64';     'ARM64' = 'NTarm64';       'x86' = 'NTx86' }[$Arq]
+
+# ------------------------------------------- preferències d'impressió (DEVMODE) --
+# Lectura i escriptura dels valors per defecte d'una impressora (PRINTER_INFO_8 / _2).
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class CpnlDevMode {
+    [StructLayout(LayoutKind.Sequential)]
+    struct PRINTER_DEFAULTS { public IntPtr pDatatype; public IntPtr pDevMode; public int DesiredAccess; }
+    [DllImport("winspool.drv", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool OpenPrinter(string name, out IntPtr h, ref PRINTER_DEFAULTS pd);
+    [DllImport("winspool.drv", SetLastError = true)]
+    static extern bool ClosePrinter(IntPtr h);
+    [DllImport("winspool.drv", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool GetPrinter(IntPtr h, int level, IntPtr buf, int cb, out int needed);
+    [DllImport("winspool.drv", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool SetPrinter(IntPtr h, int level, IntPtr buf, int cmd);
+    const int PRINTER_ALL_ACCESS = 0x000F000C;
+
+    static IntPtr Obrir(string nom) {
+        PRINTER_DEFAULTS pd = new PRINTER_DEFAULTS();
+        pd.DesiredAccess = PRINTER_ALL_ACCESS;
+        IntPtr h;
+        if (!OpenPrinter(nom, out h, ref pd)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        return h;
+    }
+    static byte[] CopiarDevMode(IntPtr p) {
+        if (p == IntPtr.Zero) return null;
+        int mida = Marshal.ReadInt16(p, 68) + Marshal.ReadInt16(p, 70);   // dmSize + dmDriverExtra
+        byte[] b = new byte[mida];
+        Marshal.Copy(p, b, 0, mida);
+        return b;
+    }
+    public static byte[] Llegir(string nom) {
+        IntPtr h = Obrir(nom);
+        try {
+            foreach (int nivell in new int[] { 8, 2 }) {
+                int cal;
+                GetPrinter(h, nivell, IntPtr.Zero, 0, out cal);
+                if (cal <= 0) continue;
+                IntPtr buf = Marshal.AllocHGlobal(cal);
+                try {
+                    if (!GetPrinter(h, nivell, buf, cal, out cal)) continue;
+                    IntPtr pDev = nivell == 8 ? Marshal.ReadIntPtr(buf) : Marshal.ReadIntPtr(buf, 7 * IntPtr.Size);
+                    byte[] dm = CopiarDevMode(pDev);
+                    if (dm != null) return dm;
+                } finally { Marshal.FreeHGlobal(buf); }
+            }
+            return null;
+        } finally { ClosePrinter(h); }
+    }
+    public static void Escriure(string nom, byte[] dm) {
+        IntPtr h = Obrir(nom);
+        IntPtr pDev = Marshal.AllocHGlobal(dm.Length);
+        IntPtr info = Marshal.AllocHGlobal(IntPtr.Size);
+        try {
+            Marshal.Copy(dm, 0, pDev, dm.Length);
+            Marshal.WriteIntPtr(info, pDev);
+            if (!SetPrinter(h, 8, info, 0)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        } finally { Marshal.FreeHGlobal(info); Marshal.FreeHGlobal(pDev); ClosePrinter(h); }
+    }
+}
+'@
+
+function Es-FormatConegut([byte[]]$Dm, $R) {
+    if (-not $Dm -or $Dm.Length -le $R.offsetMode) { return $false }
+    if ([BitConverter]::ToUInt16($Dm, 70) -ne [int]$R.dmDriverExtra) { return $false }
+    $sig = [System.Text.Encoding]::ASCII.GetString($Dm, [int]$R.offsetSignatura, $R.signatura.Length)
+    return ($sig -eq $R.signatura)
+}
+
+function Marcar-Retencio([byte[]]$Dm, $R) {
+    $Dm[[int]$R.offsetFlags] = [byte]($Dm[[int]$R.offsetFlags] -bor [int]$R.mascaraFlags)
+    $Dm[[int]$R.offsetMode] = [byte][int]$R.valorMode
+}
+
+# ----------------------------------------------------------- dades GLPI ------
+
+function Netejar([string]$Text) {
+    if ($null -eq $Text) { return '' }
+    return ($Text -replace '[\u00A0\s]+', ' ').Trim()
+}
+
+function Detectar-Marca([string]$Text) {
+    foreach ($m in $Config.marques) {
+        foreach ($patro in $m.detectar) { if ($Text -match $patro) { return $m.clau } }
+    }
+    return ''
+}
+
+function Es-IpValida([string]$Ip) {
+    if ($Ip -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { return $false }
+    foreach ($o in $Ip.Split('.')) { if ([int]$o -gt 255) { return $false } }
+    return $true
+}
+
+function Invoke-GlpiGet([string]$Uri, [hashtable]$Headers) {
+    try {
+        return Invoke-WebRequest -Uri $Uri -Method Get -Headers $Headers -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop
+    }
+    catch {
+        $response = $_.Exception.Response
+        if ($response) {
+            $status = [int]$response.StatusCode
+            $cos = ''
+            try {
+                $lector = New-Object System.IO.StreamReader($response.GetResponseStream())
+                try { $cos = $lector.ReadToEnd() } finally { $lector.Dispose() }
+            }
+            catch { $cos = '(no es pot llegir el detall de la resposta)' }
+            throw "GLPI ha retornat HTTP $status a '$Uri'. $cos"
+        }
+        throw "No es pot contactar amb el servidor GLPI '$Uri': $($_.Exception.Message)"
+    }
+}
+
+function Get-GlpiPropertyValue($Object, [string[]]$Names) {
+    if ($null -eq $Object) { return $null }
+    foreach ($wanted in $Names) {
+        foreach ($property in $Object.PSObject.Properties) {
+            if ([string]::Equals($property.Name, $wanted, [System.StringComparison]::OrdinalIgnoreCase)) {
+                return $property.Value
+            }
+        }
+    }
+    return $null
+}
+
+function Get-GlpiDisplayValue($Value) {
+    if ($null -eq $Value) { return '' }
+    if ($Value -is [string] -or $Value -is [System.ValueType]) { return ([string]$Value).Trim() }
+    if ($Value -is [System.Collections.IEnumerable]) {
+        return (@($Value | ForEach-Object { Get-GlpiDisplayValue $_ } | Where-Object { $_ }) -join ', ')
+    }
+    foreach ($key in @('completename', 'name', 'value', 'label', 'display_name')) {
+        $nested = Get-GlpiPropertyValue $Value @($key)
+        if ($null -ne $nested) { return Get-GlpiDisplayValue $nested }
+    }
+    return ''
+}
+
+function Get-IPv4FromNetworkValue($Value, [int]$Depth = 0) {
+    if ($null -eq $Value -or $Depth -gt 8) { return '' }
+    if ($Value -is [string]) {
+        foreach ($match in [regex]::Matches($Value, '(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?!\d)')) {
+            if (Es-IpValida $match.Value) { return $match.Value }
+        }
+        return ''
+    }
+    if ($Value -is [System.Collections.IDictionary]) {
+        foreach ($key in $Value.Keys) {
+            $ip = Get-IPv4FromNetworkValue $Value[$key] ($Depth + 1)
+            if ($ip) { return $ip }
+        }
+        return ''
+    }
+    if ($Value -is [System.Collections.IEnumerable]) {
+        foreach ($item in $Value) {
+            $ip = Get-IPv4FromNetworkValue $item ($Depth + 1)
+            if ($ip) { return $ip }
+        }
+        return ''
+    }
+    foreach ($property in $Value.PSObject.Properties) {
+        $ip = Get-IPv4FromNetworkValue $property.Value ($Depth + 1)
+        if ($ip) { return $ip }
+    }
+    return ''
+}
+
+function Get-GlpiPrinterIP($Printer) {
+    foreach ($property in $Printer.PSObject.Properties) {
+        if ($property.Name -match '(?i)^(ip|ipaddress|ip_address|network_ip|xarxa)$') {
+            $ip = Get-IPv4FromNetworkValue $property.Value
+            if ($ip) { return $ip }
+        }
+    }
+    foreach ($property in $Printer.PSObject.Properties) {
+        if ($property.Name -match '(?i)network|xarxa|ipaddress') {
+            $ip = Get-IPv4FromNetworkValue $property.Value
+            if ($ip) { return $ip }
+        }
+    }
+    return ''
+}
+
+function Get-GlpiPrinters([hashtable]$Headers) {
+    $start = 0
+    $total = $null
+    $result = New-Object System.Collections.ArrayList
+    while ($null -eq $total -or $start -lt $total) {
+        $end = $start + $GlpiPageSize - 1
+        $uri = '{0}/Printer/?expand_dropdowns=true&with_networkports=true&range={1}-{2}' -f $GlpiBaseUrl.TrimEnd('/'), $start, $end
+        $response = Invoke-GlpiGet -Uri $uri -Headers $Headers
+        $rangeHeader = [string]$response.Headers['Content-Range']
+        if ($rangeHeader -notmatch '^\s*(\d+)-(\d+)/(\d+)\s*$') {
+            throw "GLPI no ha retornat un Content-Range vàlid en consultar les impressores: '$rangeHeader'."
+        }
+        $rangeStart = [int]$Matches[1]
+        $rangeEnd = [int]$Matches[2]
+        $pageTotal = [int]$Matches[3]
+        if ($null -eq $total) {
+            $total = $pageTotal
+            if ($total -eq 0) { throw "GLPI no ha retornat cap impressora." }
+        }
+        elseif ($pageTotal -ne $total) {
+            throw "El total d'impressores de GLPI ha canviat durant la paginació ($total -> $pageTotal). Torna-ho a provar."
+        }
+        if ($rangeStart -ne $start -or $rangeEnd -lt $rangeStart) {
+            throw "GLPI ha retornat un rang inesperat: '$rangeHeader' (s'esperava començar a $start)."
+        }
+
+        try {
+            $page = ConvertFrom-Json -InputObject $response.Content
+            if ($null -eq $page) { $page = @() }
+            elseif ($page -isnot [System.Array]) { $page = @($page) }
+        }
+        catch { throw "La resposta de GLPI no és JSON vàlid: $($_.Exception.Message)" }
+        if ($page.Count -eq 0) { throw "GLPI ha retornat una pàgina buida abans d'arribar al final ($rangeHeader)." }
+        if ($page.Count -ne ($rangeEnd - $rangeStart + 1)) {
+            throw "La quantitat d'impressores no coincideix amb Content-Range '$rangeHeader'."
+        }
+        foreach ($printer in $page) { [void]$result.Add($printer) }
+        $start = $rangeEnd + 1
+    }
+    return , $result
+}
+
+function Carregar-Impressores {
+    if ([string]::IsNullOrWhiteSpace($GlpiBaseUrl)) { throw "Configura l'URL de l'API GLPI a 'glpi.baseUrl' o a GLPI_BASE_URL." }
+    if ([string]::IsNullOrWhiteSpace($GlpiUserToken)) { throw "Falta el user_token de GLPI. Configura 'glpi.userToken' o GLPI_USER_TOKEN." }
+    $uriBase = $null
+    if (-not [System.Uri]::TryCreate($GlpiBaseUrl, [System.UriKind]::Absolute, [ref]$uriBase) -or $uriBase.Scheme -notin @('http', 'https')) {
+        throw "L'URL GLPI no és vàlida: '$GlpiBaseUrl'."
+    }
+
+    $headers = @{
+        'Content-Type' = 'application/json'
+        'Authorization' = "user_token $GlpiUserToken"
+        'X-GLPI-Sanitized-Content' = 'false'
+    }
+    if (-not [string]::IsNullOrWhiteSpace($GlpiAppToken)) { $headers['App-Token'] = $GlpiAppToken }
+    $tokenSessio = ''
+    $fallada = $null
+    $llista = New-Object System.Collections.ArrayList
+    try {
+        $urlInit = '{0}/initSession' -f $GlpiBaseUrl.TrimEnd('/')
+        try {
+            $initResponse = Invoke-GlpiGet -Uri $urlInit -Headers $headers
+            $init = ConvertFrom-Json -InputObject $initResponse.Content
+            $tokenSessio = [string]$init.session_token
+            if ([string]::IsNullOrWhiteSpace($tokenSessio)) { throw "GLPI no ha retornat session_token." }
+        }
+        catch {
+            if ($_.Exception.Message -like 'No es pot contactar amb el servidor GLPI*') { throw }
+            throw "No s'ha pogut autenticar amb GLPI. Comprova el user_token, l'App-Token i els permisos de l'usuari sistemes.api. $($_.Exception.Message)"
+        }
+
+        $headers['Session-Token'] = $tokenSessio
+        $printers = Get-GlpiPrinters -Headers $headers
+        for ($i = 0; $i -lt $printers.Count; $i++) {
+            $printer = $printers[$i]
+            $location = Netejar (Get-GlpiDisplayValue (Get-GlpiPropertyValue $printer @('locations_id', 'location', 'Ubicació', 'ubicacio')))
+            $manufacturer = Netejar (Get-GlpiDisplayValue (Get-GlpiPropertyValue $printer @('manufacturer_id', 'manufacturers_id', 'manufacturer', 'Fabricant')))
+            $modelOriginal = Netejar (Get-GlpiDisplayValue (Get-GlpiPropertyValue $printer @('printermodel_id', 'models_id', 'model', 'Model')))
+            $name = Netejar (Get-GlpiDisplayValue (Get-GlpiPropertyValue $printer @('name', 'Nom')))
+            $serial = Netejar (Get-GlpiDisplayValue (Get-GlpiPropertyValue $printer @('serial', 'Serial')))
+            $notes = Netejar (Get-GlpiDisplayValue (Get-GlpiPropertyValue $printer @('comments', 'comment', 'notes')))
+            $ip = Get-GlpiPrinterIP $printer
+
+            $model = $modelOriginal
+            foreach ($invalid in $Config.modelsNoValids) {
+                if ($model -and $model.StartsWith($invalid, [System.StringComparison]::OrdinalIgnoreCase)) { $model = ''; break }
+            }
+            $label = $name -replace '([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}', ''
+            $label = $label -replace '(?i)\bno canviar\b', '' -replace '^/\d+\s*', ''
+            $label = Netejar $label
+            if (-not $label) { $label = $model }
+            $ipOk = Es-IpValida $ip
+            if (-not $label) { $label = ('Impressora ' + $(if ($ipOk) { $ip } else { '' })).Trim() }
+
+            $locationShort = $location -replace '(?i)^CONSORCI PER (LA )?NORMALITZACI[OÓ] LING[UÜ][IÍ]STICA\s*[-–]\s*', ''
+            $locationShort = Netejar $locationShort
+            $windowsName = Netejar (("{0} - {1}" -f $locationShort, $label) -replace '[\\,!]', ' ')
+            if ($windowsName.Length -gt 120) { $windowsName = $windowsName.Substring(0, 120).Trim() }
+            $printerId = Get-GlpiDisplayValue (Get-GlpiPropertyValue $printer @('id'))
+
+            [void]$llista.Add(@{
+                id            = $(if ($printerId) { 'G' + $printerId } else { 'G' + ($i + 1) })
+                codi          = ''
+                oficina       = $location
+                oficinaCurta  = $locationShort
+                fabricant     = $manufacturer
+                ip            = $(if ($ipOk) { $ip } else { '' })
+                model         = $model
+                modelOriginal = $modelOriginal
+                nomGlpi       = $name
+                serial        = $serial
+                notes         = $notes
+                etiqueta      = $label
+                nomImpressora = $windowsName
+                marca         = (Detectar-Marca ("{0} {1} {2}" -f $manufacturer, $modelOriginal, $name))
+                avis          = $(if (-not $ipOk) { 'Sense IP' } else { '' })
+                instalable    = $ipOk
+            })
+        }
+    }
+    catch { $fallada = $_.Exception; throw }
+    finally {
+        if ($tokenSessio) {
+            try {
+                $urlKill = '{0}/killSession' -f $GlpiBaseUrl.TrimEnd('/')
+                [void](Invoke-GlpiGet -Uri $urlKill -Headers $headers)
+            }
+            catch {
+                if ($fallada) { Escriure-Registre ("ERROR tancant la sessió GLPI: {0}" -f $_.Exception.Message) }
+                else { throw "No s'ha pogut tancar la sessió GLPI correctament: $($_.Exception.Message)" }
+            }
+        }
+    }
+
+    # Noms repetits: s'hi afegeix la IP perquè a Windows han de ser únics.
+    $grups = $llista | Group-Object { $_.nomImpressora } | Where-Object { $_.Count -gt 1 }
+    foreach ($g in $grups) {
+        foreach ($e in $g.Group) { if ($e.ip) { $e.nomImpressora = "{0} ({1})" -f $e.nomImpressora, $e.ip } }
+    }
+    return , $llista
+}
+
+# --------------------------------------------------------- estat de l'equip --
+function Es-DeSistema([string]$Nom) {
+    foreach ($p in $Config.impressoresDeSistema) { if ($Nom -like $p) { return $true } }
+    return $false
+}
+
+function Obtenir-Installades {
+    $ports = @{}
+    foreach ($p in @(Get-PrinterPort -ErrorAction SilentlyContinue)) { $ports[$p.Name] = [string]$p.PrinterHostAddress }
+
+    $llista = New-Object System.Collections.ArrayList
+    foreach ($pr in @(Get-Printer -ErrorAction SilentlyContinue | Sort-Object Name)) {
+        $ip = ''
+        if ($ports.ContainsKey($pr.PortName)) { $ip = $ports[$pr.PortName] }
+        $fila = $null
+        if ($ip) { $fila = $script:Impressores | Where-Object { $_.ip -eq $ip } | Select-Object -First 1 }
+        $seu = ''
+        $idFila = ''
+        $esperat = ''
+        if ($fila) {
+            $seu = $fila.oficinaCurta; $idFila = $fila.id
+            $patro = Patro-Model $fila (Marca-DeFila $fila)
+            if ($patro -and $pr.DriverName -ne $patro) { $esperat = $patro }
+        }
+        [void]$llista.Add(@{
+            nom         = $pr.Name
+            controlador = $pr.DriverName
+            port        = $pr.PortName
+            ip          = $ip
+            sistema     = (Es-DeSistema $pr.Name)
+            seu         = $seu
+            idFila      = $idFila
+            esperat     = $esperat
+        })
+    }
+    return , $llista
+}
+
+# ------------------------------------------------------------ controladors --
+function Trobar-ControladorInstallat($Marca, $Patrons = $null) {
+    if (-not $Patrons) { $Patrons = @($Marca.controladors) }
+    $drivers = @(Get-PrinterDriver -ErrorAction SilentlyContinue)
+    if ($EntornNatiu) { $drivers = @($drivers | Where-Object { $_.PrinterEnvironment -eq $EntornNatiu }) }
+    foreach ($patro in $Patrons) {
+        $d = $drivers | Where-Object { $_.Name -like $patro } | Select-Object -First 1
+        if ($d) { return $d.Name }
+    }
+    return $null
+}
+
+function Llegir-NomsInf([string]$Ruta) {
+    # Get-Content detecta el BOM (molts INF són UTF-16).
+    $text = Get-Content -LiteralPath $Ruta -Raw -ErrorAction Stop
+    $cadenes = @{}
+    $models = New-Object System.Collections.ArrayList
+    $seccio = ''
+    foreach ($linia in ($text -split "`r?`n")) {
+        $l = ($linia -replace ';.*$', '').Trim()
+        if (-not $l) { continue }
+        if ($l -match '^\[(.+)\]$') { $seccio = $Matches[1].Trim().ToLower(); continue }
+        if ($seccio -like 'strings*') {
+            if ($l -match '^([^=]+?)\s*=\s*"?(.*?)"?\s*$') {
+                $clau = $Matches[1].Trim().ToLower()
+                if ($seccio -eq 'strings' -or -not $cadenes.ContainsKey($clau)) { $cadenes[$clau] = $Matches[2] }
+            }
+            continue
+        }
+        if ($l -match '^"([^"]+)"\s*=') { [void]$models.Add($Matches[1]) }
+        elseif ($l -match '^%([^%]+)%\s*=') { [void]$models.Add('%' + $Matches[1] + '%') }
+    }
+    $noms = foreach ($m in $models) {
+        if ($m -match '^%(.+)%$') {
+            $k = $Matches[1].ToLower()
+            if ($cadenes.ContainsKey($k)) { $cadenes[$k] }
+        } else { $m }
+    }
+    return @{ Text = $text; Noms = @($noms | Select-Object -Unique) }
+}
+
+function Buscar-Paquet($Marca, $Patrons = $null) {
+    if (-not $Patrons) { $Patrons = @($Marca.controladors) }
+    $carpeta = Join-Path $Controladors $Marca.clau
+    if (-not (Test-Path -LiteralPath $carpeta)) { return $null }
+    $candidats = New-Object System.Collections.ArrayList
+    foreach ($inf in @(Get-ChildItem -LiteralPath $carpeta -Recurse -Filter *.inf -File -ErrorAction SilentlyContinue)) {
+        try { $r = Llegir-NomsInf $inf.FullName }
+        catch { Escriure-Registre ("AVÍS: no es pot llegir {0}: {1}" -f $inf.FullName, $_.Exception.Message); continue }
+        if ($SeccioInf -and $r.Text -notmatch [regex]::Escape($SeccioInf)) { continue }
+        for ($p = 0; $p -lt $Patrons.Count; $p++) {
+            $patro = $Patrons[$p]
+            $nom = $r.Noms | Where-Object { $_ -like $patro } | Select-Object -First 1
+            if ($nom) { [void]$candidats.Add(@{ Inf = $inf.FullName; Nom = $nom; Prioritat = $p }); break }
+        }
+    }
+    if ($candidats.Count -eq 0) { return $null }
+    return ($candidats | Sort-Object { $_.Prioritat } | Select-Object -First 1)
+}
+
+$script:CachePaquets = @{}
+
+function Estat-Controladors([bool]$Refresca) {
+    if ($Refresca) { $script:CachePaquets = @{} }
+    $res = New-Object System.Collections.ArrayList
+    foreach ($m in $Config.marques) {
+        $installat = Trobar-ControladorInstallat $m
+        $paquet = ''
+        if (-not $installat) {
+            if (-not $script:CachePaquets.ContainsKey($m.clau)) { $script:CachePaquets[$m.clau] = Buscar-Paquet $m }
+            $trobat = $script:CachePaquets[$m.clau]
+            if ($trobat) {
+                $ruta = $trobat.Inf
+                if ($ruta.StartsWith($Controladors, [System.StringComparison]::OrdinalIgnoreCase)) { $ruta = $ruta.Substring($Controladors.Length).TrimStart('\') }
+                $paquet = '{0}  ({1})' -f $trobat.Nom, $ruta
+            }
+        }
+        $usos = @($script:Impressores | Where-Object { $_.marca -eq $m.clau -and $_.instalable }).Count
+        [void]$res.Add(@{
+            clau       = $m.clau
+            nom        = $m.nom
+            nota       = $m.nota
+            descarrega = $m.descarrega
+            installat  = [string]$installat
+            paquet     = $paquet
+            carpeta    = (Join-Path $Controladors $m.clau)
+            usos       = $usos
+        })
+    }
+    return , $res
+}
+
+function Assegurar-Controlador($Marca, [string]$PatroModel) {
+    # Ordre: controlador del model (a l'equip, al paquet) i després el genèric (a l'equip, al paquet).
+    $paquet = $null
+    if ($PatroModel) {
+        $installat = Trobar-ControladorInstallat $Marca @($PatroModel)
+        if ($installat) { Escriure-Registre "Controlador del model ja instal·lat: $installat"; return $installat }
+        # Si el paquet ja és al magatzem de controladors de Windows (d'una instal·lació anterior),
+        # el controlador del model s'hi pot afegir directament, sense tornar a llegir la carpeta.
+        if ($PatroModel -notmatch '[\*\?\[]') {
+            try {
+                Add-PrinterDriver -Name $PatroModel -ErrorAction Stop | Out-Null
+                Escriure-Registre "Controlador del model afegit des del magatzem de Windows: $PatroModel"
+                return $PatroModel
+            } catch { }
+        }
+        $paquet = Buscar-Paquet $Marca @($PatroModel)
+        if (-not $paquet) { Escriure-Registre "AVÍS: no trobo '$PatroModel' a $(Join-Path $Controladors $Marca.clau); es fa servir el genèric." }
+    }
+    if (-not $paquet) {
+        $installat = Trobar-ControladorInstallat $Marca
+        if ($installat) { Escriure-Registre "Controlador genèric ja instal·lat: $installat"; return $installat }
+        $paquet = Buscar-Paquet $Marca
+    }
+    if (-not $paquet) {
+        throw ("Falta el controlador de {0} ({1}). Descarrega'l i descomprimeix-lo a drivers\{2}." -f $Marca.nom, $Marca.nota, $Marca.clau)
+    }
+    Escriure-Registre ("Instal·lant controlador '{0}' des de {1}" -f $paquet.Nom, $paquet.Inf)
+
+    $sortida = & "$env:SystemRoot\System32\pnputil.exe" /add-driver "$($paquet.Inf)" /install 2>&1 | Out-String
+    $codi = $LASTEXITCODE
+    if (@(0, 259, 3010) -notcontains $codi) { throw ("pnputil ha fallat (codi {0}): {1}" -f $codi, $sortida.Trim()) }
+
+    try { Add-PrinterDriver -Name $paquet.Nom -ErrorAction Stop | Out-Null }
+    catch { Add-PrinterDriver -Name $paquet.Nom -InfPath $paquet.Inf -ErrorAction Stop | Out-Null }
+
+    $script:CachePaquets = @{}
+    return $paquet.Nom
+}
+
+function Patro-Model($Fila, $Marca) {
+    # Marques amb un paquet per família (Sharp BP): nom exacte del controlador del model.
+    if (-not ($Marca -and $Marca.patroModel -and $Marca.controladorPerModel)) { return '' }
+    $trobat = [regex]::Match(("{0} {1}" -f $Fila.modelOriginal, $Fila.nomGlpi), $Marca.patroModel, 'IgnoreCase')
+    if (-not $trobat.Success) { return '' }
+    return $Marca.controladorPerModel.Replace('{model}', $trobat.Value.ToUpper())
+}
+
+function Marca-DeFila($Fila) {
+    return ($Config.marques | Where-Object { $_.clau -eq $Fila.marca } | Select-Object -First 1)
+}
+
+# ------------------------------------------------- retenció i codi (Sharp) --
+function Clau-Usuari {
+    if (-not $UsuariSid) { throw "No sé quin és l'usuari (falta el SID)." }
+    return [Microsoft.Win32.Registry]::Users
+}
+
+function Llegir-CodiDesat {
+    try {
+        $k = (Clau-Usuari).OpenSubKey("$UsuariSid\Software\CPNLImpressores")
+        if ($k) { try { return [string]$k.GetValue('CodiSharp', '') } finally { $k.Close() } }
+    } catch { }
+    return ''
+}
+
+function Desar-Codi([string]$Codi) {
+    $k = (Clau-Usuari).CreateSubKey("$UsuariSid\Software\CPNLImpressores")
+    try { $k.SetValue('CodiSharp', $Codi, [Microsoft.Win32.RegistryValueKind]::String) } finally { $k.Close() }
+}
+
+function Configurar-Sharp([string]$NomImpressora, $Marca, [string]$Codi) {
+    # Retorna un text curt amb el que s'ha fet (o els avisos).
+    $R = $Marca.retencio
+    if (-not $R) { return '' }
+    $fet = New-Object System.Collections.ArrayList
+
+    # 1) Valors per defecte de la impressora: "Només retenir" + "Nom d'usuari" activat.
+    try {
+        $dm = [CpnlDevMode]::Llegir($NomImpressora)
+        if (Es-FormatConegut $dm $R) {
+            Marcar-Retencio $dm $R
+            [CpnlDevMode]::Escriure($NomImpressora, $dm)
+            [void]$fet.Add('retenció per defecte')
+        } else {
+            Escriure-Registre "AVÍS: format de preferències desconegut a '$NomImpressora'; no es toca la retenció."
+            [void]$fet.Add('retenció NO configurada (format desconegut)')
+        }
+    } catch {
+        Escriure-Registre ("AVÍS retenció '{0}': {1}" -f $NomImpressora, $_.Exception.Message)
+        [void]$fet.Add('retenció NO configurada')
+    }
+
+    # 2) Preferències pròpies de l'usuari, si ja en té (si no, s'apliquen les de la impressora).
+    if ($UsuariSid) {
+        foreach ($sub in @('Printers\DevModePerUser', 'Printers\DevModes2')) {
+            try {
+                $k = (Clau-Usuari).OpenSubKey("$UsuariSid\$sub", $true)
+                if (-not $k) { continue }
+                try {
+                    $v = $k.GetValue($NomImpressora)
+                    if ($v -is [byte[]] -and (Es-FormatConegut $v $R)) {
+                        Marcar-Retencio $v $R
+                        $k.SetValue($NomImpressora, $v, [Microsoft.Win32.RegistryValueKind]::Binary)
+                    }
+                } finally { $k.Close() }
+            } catch { }
+        }
+    }
+
+    # 3) Codi de l'usuari (Sharp el llegeix de HKCU\Software\SHARP\<impressora>\printer_ui\job_control).
+    if ($Codi) {
+        $k = (Clau-Usuari).CreateSubKey("$UsuariSid\Software\SHARP\$NomImpressora\printer_ui\job_control")
+        try {
+            $k.SetValue('set_login_name', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
+            $k.SetValue('login_name', $Codi, [Microsoft.Win32.RegistryValueKind]::String)
+        } finally { $k.Close() }
+        [void]$fet.Add('codi d''usuari')
+    }
+    Escriure-Registre ("Sharp '{0}': {1}" -f $NomImpressora, ($fet -join ', '))
+    return ($fet -join ', ')
+}
+
+function Configurar-TotesSharp([string]$Codi) {
+    $n = 0
+    foreach ($pr in @(Get-Printer -ErrorAction SilentlyContinue)) {
+        $marca = $Config.marques | Where-Object { $_.retencio -and $pr.DriverName -like ($_.clau + '*') } | Select-Object -First 1
+        if (-not $marca) { continue }
+        [void](Configurar-Sharp $pr.Name $marca $Codi)
+        $n++
+    }
+    return $n
+}
+
+# ---------------------------------------------------------------- accions --
+function Installar-Impressora([string]$Id, [string]$ClauMarca) {
+    $fila = $script:PerId[$Id]
+    if (-not $fila) { throw "Aquesta impressora no és a la llista." }
+    if (-not $fila.instalable) { throw "No té una IP vàlida a GLPI." }
+
+    if (-not $ClauMarca) { $ClauMarca = $fila.marca }
+    $marca = $Config.marques | Where-Object { $_.clau -eq $ClauMarca } | Select-Object -First 1
+    if (-not $marca) { throw "Cal triar la marca." }
+
+    $nom = $fila.nomImpressora
+    $existents = @(Get-Printer -ErrorAction SilentlyContinue)
+    if ($existents | Where-Object { $_.Name -eq $nom }) { return "Ja hi era." }
+
+    $portsIp = @(Get-PrinterPort -ErrorAction SilentlyContinue | Where-Object { [string]$_.PrinterHostAddress -eq $fila.ip } | ForEach-Object { $_.Name })
+    $mateixaIp = $existents | Where-Object { $portsIp -contains $_.PortName } | Select-Object -First 1
+    if ($mateixaIp) { return ("Ja hi és amb el nom '{0}'." -f $mateixaIp.Name) }
+
+    $controlador = Assegurar-Controlador $marca (Patro-Model $fila $marca)
+
+    $nomPort = $Config.prefixPort + $fila.ip
+    if (-not (Get-PrinterPort -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $nomPort })) {
+        Add-PrinterPort -Name $nomPort -PrinterHostAddress $fila.ip -ErrorAction Stop | Out-Null
+    }
+    Add-Printer -Name $nom -DriverName $controlador -PortName $nomPort -ErrorAction Stop | Out-Null
+    Escriure-Registre ("Afegida '{0}' ({1}) amb '{2}'" -f $nom, $fila.ip, $controlador)
+
+    $extra = ''
+    if ($marca.retencio) {
+        $extra = Configurar-Sharp $nom $marca (Llegir-CodiDesat)
+        if ($extra) { $extra = " ($extra)" }
+    }
+    return ("Instal·lada amb {0}{1}." -f $controlador, $extra)
+}
+
+function Corregir-Controlador([string]$Nom) {
+    $pr = @(Get-Printer -ErrorAction SilentlyContinue) | Where-Object { $_.Name -eq $Nom } | Select-Object -First 1
+    if (-not $pr) { throw "Aquesta impressora ja no existeix." }
+    $ip = [string](Get-PrinterPort -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $pr.PortName } | Select-Object -First 1).PrinterHostAddress
+    $fila = $script:Impressores | Where-Object { $ip -and $_.ip -eq $ip } | Select-Object -First 1
+    if (-not $fila) { throw "No és a GLPI." }
+    $marca = Marca-DeFila $fila
+    $patro = Patro-Model $fila $marca
+    if (-not $patro) { throw "No es pot saber el model a partir de GLPI." }
+    $controlador = Assegurar-Controlador $marca $patro
+    if ($controlador -ne $patro) { throw "No s'ha trobat el controlador '$patro'." }
+    Set-Printer -Name $pr.Name -DriverName $controlador -ErrorAction Stop
+    Escriure-Registre ("Canviat el controlador de '{0}': {1} -> {2}" -f $pr.Name, $pr.DriverName, $controlador)
+    if ($marca.retencio) { [void](Configurar-Sharp $pr.Name $marca (Llegir-CodiDesat)) }
+    return ("Ara fa servir {0}." -f $controlador)
+}
+
+function Esborrar-Impressora([string]$Nom) {
+    $pr = @(Get-Printer -ErrorAction SilentlyContinue) | Where-Object { $_.Name -eq $Nom } | Select-Object -First 1
+    if (-not $pr) { throw "Aquesta impressora ja no existeix." }
+    if (Es-DeSistema $Nom) { throw "És una impressora del sistema i no s'esborra des d'aquí." }
+
+    $port = $pr.PortName
+    Remove-Printer -InputObject $pr -ErrorAction Stop
+
+    # Si el port TCP/IP ja no el fa servir cap impressora, també s'esborra.
+    Start-Sleep -Milliseconds 400
+    $enUs = @(Get-Printer -ErrorAction SilentlyContinue | Where-Object { $_.PortName -eq $port })
+    if ($enUs.Count -eq 0) {
+        $p = Get-PrinterPort -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $port -and $_.PrinterHostAddress } | Select-Object -First 1
+        if ($p) { try { Remove-PrinterPort -Name $port -ErrorAction Stop } catch { } }
+    }
+    Escriure-Registre ("Esborrada '{0}' (port {1})" -f $Nom, $port)
+    return "Esborrada."
+}
+
+# =================================================================== FINESTRA ==
+[xml]$Xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Impressores CPNL" Width="1320" Height="860" MinWidth="1000" MinHeight="600"
+        WindowStartupLocation="CenterScreen" FontFamily="Segoe UI" FontSize="13"
+        Background="#F5F5F5" Foreground="#242424" UseLayoutRounding="True">
+  <Window.Resources>
+    <Style x:Key="Btn" TargetType="Button">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#E1E1E1"/>
+      <Setter Property="Foreground" Value="#242424"/>
+      <Setter Property="Height" Value="32"/>
+      <Setter Property="Padding" Value="12,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="b" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="1" CornerRadius="4" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Opacity" Value="0.85"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter TargetName="b" Property="Opacity" Value="0.45"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="BtnPrimari" TargetType="Button" BasedOn="{StaticResource Btn}">
+      <Setter Property="Background" Value="#1B3A6B"/><Setter Property="BorderBrush" Value="#1B3A6B"/><Setter Property="Foreground" Value="White"/>
+    </Style>
+    <Style x:Key="BtnPerill" TargetType="Button" BasedOn="{StaticResource Btn}">
+      <Setter Property="Foreground" Value="#C50F1F"/>
+    </Style>
+    <Style x:Key="BtnPerillPle" TargetType="Button" BasedOn="{StaticResource Btn}">
+      <Setter Property="Background" Value="#C50F1F"/><Setter Property="BorderBrush" Value="#C50F1F"/><Setter Property="Foreground" Value="White"/>
+    </Style>
+    <Style x:Key="BtnLink" TargetType="Button" BasedOn="{StaticResource Btn}">
+      <Setter Property="Background" Value="Transparent"/><Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="Foreground" Value="#1B3A6B"/><Setter Property="Padding" Value="4,0"/><Setter Property="Height" Value="24"/>
+    </Style>
+    <Style x:Key="Nav" TargetType="RadioButton">
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="RadioButton">
+            <Border x:Name="b" Background="Transparent" BorderBrush="Transparent" BorderThickness="3,0,0,0" Padding="13,8">
+              <ContentPresenter/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="#F3F3F3"/></Trigger>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="b" Property="Background" Value="#E6ECF5"/>
+                <Setter TargetName="b" Property="BorderBrush" Value="#1B3A6B"/>
+                <Setter Property="FontWeight" Value="SemiBold"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="Cap" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="12"/><Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Foreground" Value="#616161"/><Setter Property="Margin" Value="16,16,16,4"/>
+    </Style>
+    <Style TargetType="DataGrid">
+      <Setter Property="AutoGenerateColumns" Value="False"/>
+      <Setter Property="CanUserAddRows" Value="False"/>
+      <Setter Property="CanUserDeleteRows" Value="False"/>
+      <Setter Property="CanUserResizeRows" Value="False"/>
+      <Setter Property="CanUserReorderColumns" Value="False"/>
+      <Setter Property="IsReadOnly" Value="True"/>
+      <Setter Property="HeadersVisibility" Value="Column"/>
+      <Setter Property="GridLinesVisibility" Value="Horizontal"/>
+      <Setter Property="HorizontalGridLinesBrush" Value="#EFEFEF"/>
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="RowBackground" Value="White"/>
+      <Setter Property="BorderBrush" Value="#E1E1E1"/>
+      <Setter Property="SelectionMode" Value="Single"/>
+      <Setter Property="RowHeaderWidth" Value="0"/>
+      <Setter Property="VirtualizingPanel.IsVirtualizingWhenGrouping" Value="True"/>
+    </Style>
+    <Style TargetType="DataGridColumnHeader">
+      <Setter Property="Background" Value="#FAFAFA"/><Setter Property="Foreground" Value="#616161"/>
+      <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="FontSize" Value="12"/>
+      <Setter Property="Padding" Value="8,8"/><Setter Property="BorderBrush" Value="#E1E1E1"/>
+      <Setter Property="BorderThickness" Value="0,0,0,1"/>
+    </Style>
+    <Style TargetType="DataGridCell">
+      <Setter Property="Padding" Value="8,5"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="DataGridCell">
+            <Border Padding="{TemplateBinding Padding}" Background="Transparent"><ContentPresenter VerticalAlignment="Center"/></Border>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="DataGridRow">
+      <Setter Property="MinHeight" Value="40"/>
+      <Setter Property="Background" Value="{Binding Fons}"/>
+    </Style>
+    <Style x:Key="Toast" TargetType="Border">
+      <Setter Property="CornerRadius" Value="6"/><Setter Property="Padding" Value="14,9"/>
+    </Style>
+  </Window.Resources>
+
+  <Grid>
+    <Grid.RowDefinitions><RowDefinition Height="48"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+
+    <!-- barra superior -->
+    <DockPanel Grid.Row="0" Background="#1B3A6B" LastChildFill="True">
+      <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0">
+        <Border Width="26" Height="26" CornerRadius="5" Background="White">
+          <TextBlock Text="&#xE749;" FontFamily="Segoe MDL2 Assets" Foreground="#1B3A6B" FontSize="15"
+                     HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Border>
+        <TextBlock Text="Impressores CPNL" Foreground="White" FontSize="16" FontWeight="SemiBold" Margin="8,0,0,0" VerticalAlignment="Center"/>
+      </StackPanel>
+      <TextBlock x:Name="txtUsuari" DockPanel.Dock="Right" Foreground="White" FontSize="12" VerticalAlignment="Center" Margin="0,0,16,0"/>
+      <Grid Width="520" HorizontalAlignment="Center" VerticalAlignment="Center">
+        <Border Background="White" CornerRadius="4" Height="32" Opacity="0.95"/>
+        <TextBlock Text="&#xE721;" FontFamily="Segoe MDL2 Assets" Foreground="#616161" Margin="11,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False"/>
+        <TextBlock x:Name="txtCercaPista" Text="Cerca per seu, població, nom, model o IP..." Foreground="#8A8A8A"
+                   Margin="34,0,30,0" VerticalAlignment="Center" IsHitTestVisible="False"/>
+        <TextBox x:Name="txtCerca" Background="Transparent" BorderThickness="0" Margin="32,0,30,0"
+                 VerticalAlignment="Center" FontSize="13"/>
+        <Button x:Name="btnNetejaCerca" Style="{StaticResource BtnLink}" HorizontalAlignment="Right" Margin="0,0,4,0"
+                Foreground="#616161" Content="&#xE711;" FontFamily="Segoe MDL2 Assets" FontSize="10" Visibility="Collapsed"/>
+      </Grid>
+    </DockPanel>
+
+    <Grid Grid.Row="1">
+      <Grid.ColumnDefinitions><ColumnDefinition Width="250"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+
+      <!-- barra lateral -->
+      <Border Grid.Column="0" Background="White" BorderBrush="#E1E1E1" BorderThickness="0,0,1,0">
+        <DockPanel>
+          <StackPanel DockPanel.Dock="Top">
+            <TextBlock Text="IMPRESSORES" Style="{StaticResource Cap}"/>
+            <RadioButton x:Name="rbAfegir" GroupName="nav" Style="{StaticResource Nav}" IsChecked="True">
+              <DockPanel><TextBlock x:Name="nAfegir" DockPanel.Dock="Right" Foreground="#616161" FontSize="12" FontWeight="Normal"/>
+                <TextBlock Text="Afegir impressores"/></DockPanel>
+            </RadioButton>
+            <RadioButton x:Name="rbInst" GroupName="nav" Style="{StaticResource Nav}">
+              <DockPanel><TextBlock x:Name="nInst" DockPanel.Dock="Right" Foreground="#616161" FontSize="12" FontWeight="Normal"/>
+                <TextBlock Text="Instal·lades a l'equip"/></DockPanel>
+            </RadioButton>
+            <RadioButton x:Name="rbCtrl" GroupName="nav" Style="{StaticResource Nav}">
+              <DockPanel><TextBlock x:Name="nCtrl" DockPanel.Dock="Right" Foreground="#616161" FontSize="12" FontWeight="Normal" Text="..."/>
+                <TextBlock Text="Controladors"/></DockPanel>
+            </RadioButton>
+            <TextBlock Text="UBICACIONS" Style="{StaticResource Cap}"/>
+          </StackPanel>
+          <ListBox x:Name="lbUbicacions" BorderThickness="0" Margin="0,0,0,8" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+            <ListBox.ItemTemplate>
+              <DataTemplate>
+                <DockPanel Width="200" Margin="6,2">
+                  <TextBlock DockPanel.Dock="Right" Text="{Binding N}" Foreground="#616161" FontSize="11"/>
+                  <TextBlock Text="{Binding Nom}" TextTrimming="CharacterEllipsis"/>
+                </DockPanel>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
+        </DockPanel>
+      </Border>
+
+      <!-- contingut -->
+      <Grid Grid.Column="1">
+        <!-- AFEGIR -->
+        <DockPanel x:Name="pnlAfegir" Margin="24,18,24,0">
+          <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,12">
+            <TextBlock Text="Afegir impressores" FontSize="22" FontWeight="SemiBold"/>
+            <TextBlock x:Name="txtSubAfegir" Foreground="#616161" VerticalAlignment="Bottom" Margin="14,0,0,3"/>
+          </StackPanel>
+          <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,10">
+            <ComboBox x:Name="cbMarca" Width="170" Height="30" VerticalContentAlignment="Center"/>
+            <CheckBox x:Name="chkAmaga" Content="Amaga les ja instal·lades" Margin="14,0,0,0" VerticalAlignment="Center" Foreground="#616161"/>
+            <CheckBox x:Name="chkSenseIp" Content="Mostra les que no tenen IP" Margin="14,0,0,0" VerticalAlignment="Center" Foreground="#616161"/>
+            <Button x:Name="btnSelVisibles" Style="{StaticResource BtnLink}" Content="Selecciona les visibles" Margin="14,0,0,0"/>
+          </StackPanel>
+          <Border DockPanel.Dock="Bottom" Background="White" BorderBrush="#E1E1E1" BorderThickness="0,1,0,0" Margin="-24,0,-24,0" Padding="24,10">
+            <DockPanel>
+              <Button x:Name="btnInstallar" DockPanel.Dock="Right" Style="{StaticResource BtnPrimari}" Content="Instal·la les seleccionades" Margin="8,0,0,0"/>
+              <Button x:Name="btnDesmarca" DockPanel.Dock="Right" Style="{StaticResource Btn}" Content="Desmarca-les"/>
+              <TextBlock x:Name="txtSel" FontWeight="SemiBold" VerticalAlignment="Center" Text="Cap impressora seleccionada"/>
+              <ProgressBar x:Name="pbProg" Height="6" Width="300" Margin="16,0,0,0" HorizontalAlignment="Left" Visibility="Collapsed" Foreground="#1B3A6B"/>
+            </DockPanel>
+          </Border>
+          <DataGrid x:Name="dgImp" Margin="0,0,0,12">
+            <DataGrid.GroupStyle>
+              <GroupStyle>
+                <GroupStyle.HeaderTemplate>
+                  <DataTemplate>
+                    <Border Background="#FAFAFA" BorderBrush="#E1E1E1" BorderThickness="0,0,0,1" Padding="12,7">
+                      <DockPanel>
+                        <Button DockPanel.Dock="Right" Style="{StaticResource BtnLink}" Uid="selgrup" Tag="{Binding Name}" Content="Selecciona / desmarca"/>
+                        <TextBlock VerticalAlignment="Center" TextTrimming="CharacterEllipsis">
+                          <Run Text="{Binding Name, Mode=OneWay}" FontWeight="SemiBold"/>
+                          <Run Text="   "/>
+                          <Run Text="{Binding ItemCount, Mode=OneWay}" Foreground="#616161"/>
+                        </TextBlock>
+                      </DockPanel>
+                    </Border>
+                  </DataTemplate>
+                </GroupStyle.HeaderTemplate>
+              </GroupStyle>
+            </DataGrid.GroupStyle>
+            <DataGrid.Columns>
+              <DataGridTemplateColumn Width="44">
+                <DataGridTemplateColumn.CellTemplate>
+                  <DataTemplate>
+                    <CheckBox Uid="chk" IsChecked="{Binding Sel, Mode=OneWay}" IsEnabled="{Binding Seleccionable, Mode=OneWay}" HorizontalAlignment="Center"/>
+                  </DataTemplate>
+                </DataGridTemplateColumn.CellTemplate>
+              </DataGridTemplateColumn>
+              <DataGridTemplateColumn Header="Impressora" Width="*">
+                <DataGridTemplateColumn.CellTemplate>
+                  <DataTemplate>
+                    <StackPanel>
+                      <TextBlock Text="{Binding Etiqueta}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                      <TextBlock Text="{Binding Detall}" Foreground="#616161" FontSize="12" TextTrimming="CharacterEllipsis" ToolTip="Nom que tindrà a Windows"/>
+                      <TextBlock Text="{Binding Notes}" Visibility="{Binding VisNotes}" Foreground="#616161" FontSize="11" TextTrimming="CharacterEllipsis"/>
+                    </StackPanel>
+                  </DataTemplate>
+                </DataGridTemplateColumn.CellTemplate>
+              </DataGridTemplateColumn>
+              <DataGridTextColumn Header="IP" Binding="{Binding IP}" Width="130" FontFamily="Consolas"/>
+              <DataGridTemplateColumn Header="Marca" Width="150">
+                <DataGridTemplateColumn.CellTemplate>
+                  <DataTemplate>
+                    <Grid>
+                      <Border Visibility="{Binding VisMarca}" Background="#E6ECF5" CornerRadius="10" Padding="8,2" HorizontalAlignment="Left">
+                        <TextBlock Text="{Binding MarcaNom}" Foreground="#1B3A6B" FontWeight="SemiBold" FontSize="12"/>
+                      </Border>
+                      <ComboBox Uid="marca" Visibility="{Binding VisTria}" Height="26"
+                                ItemsSource="{Binding DataContext.Marques, RelativeSource={RelativeSource AncestorType=Window}}"
+                                DisplayMemberPath="nom" SelectedValuePath="clau" SelectedValue="{Binding MarcaTriada, Mode=OneWay}"/>
+                    </Grid>
+                  </DataTemplate>
+                </DataGridTemplateColumn.CellTemplate>
+              </DataGridTemplateColumn>
+              <DataGridTemplateColumn Header="Estat" Width="260">
+                <DataGridTemplateColumn.CellTemplate>
+                  <DataTemplate>
+                    <StackPanel>
+                      <Border Visibility="{Binding VisEstat}" Background="{Binding EstatFons}" CornerRadius="3" Padding="7,1" HorizontalAlignment="Left">
+                        <TextBlock Text="{Binding EstatText}" Foreground="{Binding EstatColor}" FontWeight="SemiBold" FontSize="11"/>
+                      </Border>
+                      <TextBlock Text="{Binding EstatMsg}" Foreground="#616161" FontSize="11.5" TextWrapping="Wrap"/>
+                    </StackPanel>
+                  </DataTemplate>
+                </DataGridTemplateColumn.CellTemplate>
+              </DataGridTemplateColumn>
+            </DataGrid.Columns>
+          </DataGrid>
+        </DockPanel>
+
+        <!-- INSTAL·LADES -->
+        <DockPanel x:Name="pnlInst" Margin="24,18,24,0" Visibility="Collapsed">
+          <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,12">
+            <TextBlock Text="Instal·lades a l'equip" FontSize="22" FontWeight="SemiBold"/>
+            <TextBlock x:Name="txtSubInst" Foreground="#616161" VerticalAlignment="Bottom" Margin="14,0,0,3"/>
+          </StackPanel>
+          <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
+            <Button x:Name="btnActualitza" DockPanel.Dock="Right" Style="{StaticResource Btn}" Content="Actualitza" Margin="8,0,0,0"/>
+            <Button x:Name="btnCodi" DockPanel.Dock="Right" Style="{StaticResource Btn}" Content="Codi Sharp"/>
+            <CheckBox x:Name="chkSistema" Content="Mostra les del sistema (PDF, XPS, Fax...)" VerticalAlignment="Center" Foreground="#616161"/>
+          </DockPanel>
+          <Border DockPanel.Dock="Bottom" Background="White" BorderBrush="#E1E1E1" BorderThickness="0,1,0,0" Margin="-24,0,-24,0" Padding="24,10">
+            <DockPanel>
+              <Button x:Name="btnEsborrar" DockPanel.Dock="Right" Style="{StaticResource BtnPerillPle}" Content="Esborra les seleccionades" Margin="8,0,0,0"/>
+              <Button x:Name="btnDesmarcaInst" DockPanel.Dock="Right" Style="{StaticResource Btn}" Content="Desmarca-les"/>
+              <TextBlock x:Name="txtSelInst" FontWeight="SemiBold" VerticalAlignment="Center" Text="Cap impressora seleccionada"/>
+            </DockPanel>
+          </Border>
+          <DataGrid x:Name="dgInst" Margin="0,0,0,12">
+            <DataGrid.Columns>
+              <DataGridTemplateColumn Width="44">
+                <DataGridTemplateColumn.CellTemplate>
+                  <DataTemplate>
+                    <CheckBox Uid="chk" IsChecked="{Binding Sel, Mode=OneWay}" IsEnabled="{Binding Seleccionable, Mode=OneWay}" HorizontalAlignment="Center"/>
+                  </DataTemplate>
+                </DataGridTemplateColumn.CellTemplate>
+              </DataGridTemplateColumn>
+              <DataGridTemplateColumn Header="Nom" Width="*">
+                <DataGridTemplateColumn.CellTemplate>
+                  <DataTemplate>
+                    <StackPanel>
+                      <TextBlock Text="{Binding Nom}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                      <TextBlock Text="{Binding Port}" Foreground="#616161" FontSize="12"/>
+                      <TextBlock Text="{Binding EstatMsg}" Foreground="#C50F1F" FontSize="11.5" TextWrapping="Wrap"/>
+                    </StackPanel>
+                  </DataTemplate>
+                </DataGridTemplateColumn.CellTemplate>
+              </DataGridTemplateColumn>
+              <DataGridTemplateColumn Header="Ubicació (GLPI)" Width="200">
+                <DataGridTemplateColumn.CellTemplate>
+                  <DataTemplate>
+                    <Border Background="#F0F0F0" CornerRadius="3" Padding="6,1" HorizontalAlignment="Left">
+                      <TextBlock Text="{Binding Seu}" Foreground="#616161" FontSize="11"/>
+                    </Border>
+                  </DataTemplate>
+                </DataGridTemplateColumn.CellTemplate>
+              </DataGridTemplateColumn>
+              <DataGridTextColumn Header="IP" Binding="{Binding IP}" Width="130" FontFamily="Consolas"/>
+              <DataGridTemplateColumn Header="Controlador" Width="240">
+                <DataGridTemplateColumn.CellTemplate>
+                  <DataTemplate>
+                    <StackPanel>
+                      <TextBlock Text="{Binding Controlador}" TextWrapping="Wrap" FontSize="12.5"/>
+                      <StackPanel Orientation="Horizontal" Visibility="{Binding VisEsperat}" Margin="0,3,0,0">
+                        <Border Background="#FFF4CE" CornerRadius="3" Padding="6,1" ToolTip="{Binding Esperat}">
+                          <TextBlock Text="No és el del model" Foreground="#8A5D00" FontWeight="SemiBold" FontSize="11"/>
+                        </Border>
+                        <Button Style="{StaticResource BtnLink}" Uid="corregeix" Content="Corregeix" Height="20"/>
+                      </StackPanel>
+                    </StackPanel>
+                  </DataTemplate>
+                </DataGridTemplateColumn.CellTemplate>
+              </DataGridTemplateColumn>
+              <DataGridTemplateColumn Width="110">
+                <DataGridTemplateColumn.CellTemplate>
+                  <DataTemplate>
+                    <Button Style="{StaticResource BtnPerill}" Uid="esborra" Content="Esborra" Height="28" Visibility="{Binding VisEsborra}"/>
+                  </DataTemplate>
+                </DataGridTemplateColumn.CellTemplate>
+              </DataGridTemplateColumn>
+            </DataGrid.Columns>
+          </DataGrid>
+        </DockPanel>
+
+        <!-- CONTROLADORS -->
+        <DockPanel x:Name="pnlCtrl" Margin="24,18,24,12" Visibility="Collapsed">
+          <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,12">
+            <TextBlock Text="Controladors" FontSize="22" FontWeight="SemiBold"/>
+            <TextBlock Text="Controladors genèrics per marca" Foreground="#616161" VerticalAlignment="Bottom" Margin="14,0,0,3"/>
+          </StackPanel>
+          <Border DockPanel.Dock="Top" Background="#E8F1FB" BorderBrush="#B6D3F2" BorderThickness="1" CornerRadius="4" Padding="14,10" Margin="0,0,0,12">
+            <TextBlock x:Name="txtInfoCtrl" TextWrapping="Wrap" Foreground="#0A3D6E" FontSize="12.5"/>
+          </Border>
+          <DockPanel DockPanel.Dock="Top" Margin="0,0,0,12">
+            <Button x:Name="btnComprova" DockPanel.Dock="Right" Style="{StaticResource Btn}" Content="Torna a comprovar"/>
+            <TextBlock/>
+          </DockPanel>
+          <ScrollViewer VerticalScrollBarVisibility="Auto">
+            <ItemsControl x:Name="icCtrl">
+              <ItemsControl.ItemsPanel><ItemsPanelTemplate><WrapPanel/></ItemsPanelTemplate></ItemsControl.ItemsPanel>
+              <ItemsControl.ItemTemplate>
+                <DataTemplate>
+                  <Border Width="340" Margin="0,0,16,16" Background="White" BorderBrush="#E1E1E1" BorderThickness="1" CornerRadius="6" Padding="16,14">
+                    <StackPanel>
+                      <DockPanel>
+                        <Border DockPanel.Dock="Right" Background="{Binding EstatFons}" CornerRadius="3" Padding="7,1">
+                          <TextBlock Text="{Binding EstatText}" Foreground="{Binding EstatColor}" FontWeight="SemiBold" FontSize="11"/>
+                        </Border>
+                        <TextBlock Text="{Binding nom}" FontSize="15" FontWeight="SemiBold"/>
+                      </DockPanel>
+                      <TextBlock Text="Controlador genèric" Foreground="#616161" FontSize="12" Margin="0,8,0,0"/>
+                      <TextBlock Text="{Binding nota}" TextWrapping="Wrap"/>
+                      <TextBlock Text="{Binding DetallK}" Foreground="#616161" FontSize="12" Margin="0,8,0,0"/>
+                      <TextBlock Text="{Binding DetallV}" TextWrapping="Wrap" FontFamily="Consolas" FontSize="12"/>
+                      <TextBlock Foreground="#616161" FontSize="12" Margin="0,8,0,0">
+                        <Run Text="Impressores de GLPI d'aquesta marca: "/><Run Text="{Binding usos, Mode=OneWay}" FontWeight="SemiBold"/>
+                      </TextBlock>
+                      <Button Style="{StaticResource Btn}" Uid="descarrega" Tag="{Binding descarrega}" Content="Pàgina de descàrrega"
+                              HorizontalAlignment="Left" Height="28" Margin="0,10,0,0"/>
+                    </StackPanel>
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </ScrollViewer>
+        </DockPanel>
+
+        <!-- avís flotant -->
+        <Border x:Name="toast" Style="{StaticResource Toast}" Background="#1B3A6B" HorizontalAlignment="Center"
+                VerticalAlignment="Bottom" Margin="0,0,0,70" Visibility="Collapsed" MaxWidth="640">
+          <TextBlock x:Name="txtToast" Foreground="White" TextWrapping="Wrap"/>
+        </Border>
+      </Grid>
+    </Grid>
+  </Grid>
+</Window>
+'@
+
+$Finestra = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $Xaml))
+$UI = @{}
+foreach ($n in $Xaml.SelectNodes('//*[@*[local-name()="Name"]]')) {
+    $nom = $n.GetAttribute('Name', 'http://schemas.microsoft.com/winfx/2006/xaml')
+    if ($nom) { $UI[$nom] = $Finestra.FindName($nom) }
+}
+
+# ============================================================ ESTAT I DADES ==
+$script:ErrorGlpi = ''
+$script:Impressores = New-Object System.Collections.ArrayList
+try { $script:Impressores = Carregar-Impressores }
+catch {
+    $script:ErrorGlpi = $_.Exception.Message
+    Escriure-Registre ("ERROR llegint impressores de GLPI: {0}" -f $_.Exception.Message)
+}
+$script:PerId = @{}
+foreach ($d in $script:Impressores) { $script:PerId[$d.id] = $d }
+
+$script:Vista = 'afegir'
+$script:Cerca = @{ afegir = ''; installades = '' }
+$script:Ubicacio = ''
+$script:Ocupat = $false
+$script:Files = New-Object System.Collections.ObjectModel.ObservableCollection[object]
+$script:FilesInst = New-Object System.Collections.ObjectModel.ObservableCollection[object]
+$script:IpsInst = @{}
+$script:EstatCtrl = $null
+$script:Temporitzador = $null
+
+$Colors = @{
+    ok     = @('#DFF3E2', '#107C10'); err  = @('#FDE7E9', '#C50F1F'); act = @('#E8F1FB', '#0F6CBD')
+    risk   = @('#FFF4CE', '#8A5D00'); none = @('#F0F0F0', '#555555')
+}
+
+function Normalitzar-Text([string]$Text) {
+    if (-not $Text) { return '' }
+    $d = $Text.Normalize([Text.NormalizationForm]::FormD)
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($c in $d.ToCharArray()) {
+        if ([Globalization.CharUnicodeInfo]::GetUnicodeCategory($c) -ne [Globalization.UnicodeCategory]::NonSpacingMark -and $c -ne [char]0x00B7) { [void]$sb.Append($c) }
+    }
+    return $sb.ToString().ToLowerInvariant()
+}
+
+function Termes-Cerca([string]$Text) {
+    $q = ' ' + (Normalitzar-Text $Text) + ' '
+    if ($Config.sinonims) {
+        foreach ($p in $Config.sinonims.PSObject.Properties) {
+            $q = $q.Replace(' ' + (Normalitzar-Text $p.Name) + ' ', ' ' + (Normalitzar-Text $p.Value) + ' ')
+        }
+    }
+    return @($q.Split(' ', [StringSplitOptions]::RemoveEmptyEntries))
+}
+
+function Nom-Marca([string]$Clau) {
+    $m = $Config.marques | Where-Object { $_.clau -eq $Clau } | Select-Object -First 1
+    if ($m) { return $m.nom }
+    return $Clau
+}
+
+function Marca-Efectiva($F) { if ($F.MarcaTriada) { return $F.MarcaTriada } return $F.Dades.marca }
+
+function Actualitzar-Fila($F) {
+    $d = $F.Dades
+    $F.Installada = [bool]($d.ip -and $script:IpsInst.ContainsKey($d.ip))
+    $F.Seleccionable = [bool]($d.instalable -and -not $F.Installada -and -not $script:Ocupat)
+    if (-not $F.Seleccionable -and -not $script:Ocupat) { $F.Sel = $false }
+    $c = $null; $text = ''; $msg = ''
+    switch ($F.Estat) {
+        'treball' { $c = $Colors.act; $text = 'Instal·lant...' }
+        'ok'      { $c = $Colors.ok;  $text = 'Instal·lada'; $msg = $F.Missatge }
+        'err'     { $c = $Colors.err; $text = 'Error'; $msg = $F.Missatge }
+        default {
+            if ($F.Installada) {
+                $c = $Colors.ok; $text = 'Instal·lada'
+                $nomEq = $script:IpsInst[$d.ip]
+                if ($nomEq -ne $d.nomImpressora) { $msg = 'com a "' + $nomEq + '"' }
+            }
+            elseif (-not $d.instalable) { $c = $Colors.none; $text = 'Sense IP' }
+            elseif ($d.avis) { $c = $Colors.risk; $text = $d.avis }
+        }
+    }
+    if ($c) { $F.EstatFons = $c[0]; $F.EstatColor = $c[1]; $F.VisEstat = 'Visible' } else { $F.VisEstat = 'Collapsed' }
+    $F.EstatText = $text
+    $F.EstatMsg = $msg
+    if ($F.Sel) { $F.Fons = '#EBF3FC' }
+    elseif ($F.Estat -eq 'err') { $F.Fons = '#FDE7E9' }
+    elseif ($F.Estat -eq 'ok' -or $F.Installada) { $F.Fons = '#E9F6EC' }
+    else { $F.Fons = 'White' }
+}
+
+function Crear-Files {
+    $script:Files.Clear()
+    foreach ($d in $script:Impressores) {
+        $detall = $d.nomImpressora
+        if ($d.model) { $detall = $d.model + '  ·  ' + $detall }
+        $f = [pscustomobject]@{
+            Id = $d.id; Dades = $d
+            Grup = $d.oficinaCurta
+            Etiqueta = $d.etiqueta; Detall = $detall
+            Notes = $d.notes
+            VisNotes = $(if ($d.notes) { 'Visible' } else { 'Collapsed' })
+            IP = $(if ($d.ip) { $d.ip } else { '—' })
+            MarcaNom = (Nom-Marca $d.marca); MarcaTriada = ''
+            VisMarca = $(if ($d.marca -or -not $d.instalable) { 'Visible' } else { 'Collapsed' })
+            VisTria = $(if (-not $d.marca -and $d.instalable) { 'Visible' } else { 'Collapsed' })
+            Sel = $false; Seleccionable = $false; Installada = $false
+            Estat = ''; Missatge = ''
+            EstatText = ''; EstatFons = '#FFFFFF'; EstatColor = '#242424'; EstatMsg = ''; VisEstat = 'Collapsed'
+            Fons = 'White'
+            Text = (Normalitzar-Text (@($d.oficina, $d.oficinaCurta, $d.fabricant, $d.ip, $d.model, $d.modelOriginal,
+                    $d.nomGlpi, $d.serial, $d.notes, $d.etiqueta, $d.nomImpressora, $d.marca, 'cnl cpnl') -join ' '))
+        }
+        if (-not $d.marca -and -not $d.instalable) { $f.MarcaNom = 'Desconeguda' }
+        Actualitzar-Fila $f
+        $script:Files.Add($f)
+    }
+}
+
+function Recarregar-Installades {
+    $llista = Obtenir-Installades
+    $script:IpsInst = @{}
+    foreach ($p in $llista) { if ($p.ip -and -not $script:IpsInst.ContainsKey($p.ip)) { $script:IpsInst[$p.ip] = $p.nom } }
+    $script:FilesInst.Clear()
+    foreach ($p in $llista) {
+        $seu = $p.seu
+        if (-not $seu) { $seu = $(if ($p.sistema) { 'Sistema' } else { 'No és a GLPI' }) }
+        $script:FilesInst.Add([pscustomobject]@{
+            Nom = $p.nom; Port = 'Port: ' + $p.port; Seu = $seu; IP = $(if ($p.ip) { $p.ip } else { '—' })
+            Controlador = $p.controlador; Esperat = $p.esperat
+            VisEsperat = $(if ($p.esperat) { 'Visible' } else { 'Collapsed' })
+            VisEsborra = $(if ($p.sistema) { 'Collapsed' } else { 'Visible' })
+            Sistema = [bool]$p.sistema; Sel = $false; Seleccionable = (-not $p.sistema)
+            EstatMsg = ''; Fons = 'White'
+            Text = (Normalitzar-Text (@($p.nom, $p.seu, $p.ip, $p.port, $p.controlador) -join ' '))
+        })
+    }
+    foreach ($f in $script:Files) { Actualitzar-Fila $f }
+}
+
+# --------------------------------------------------------------- vistes ------
+$script:VistaImp = [System.Windows.Data.CollectionViewSource]::GetDefaultView($script:Files)
+$script:VistaImp.GroupDescriptions.Add((New-Object System.Windows.Data.PropertyGroupDescription 'Grup'))
+$script:VistaImp.Filter = [Predicate[object]]{
+    param($f)
+    if (-not $UI.chkSenseIp.IsChecked -and -not $f.Dades.instalable) { return $false }
+    if ($script:Ubicacio -and $f.Dades.oficinaCurta -ne $script:Ubicacio) { return $false }
+    $mf = [string]$UI.cbMarca.SelectedValue
+    if ($mf -and (Marca-Efectiva $f) -ne $mf) { return $false }
+    if ($UI.chkAmaga.IsChecked -and $f.Installada -and -not $f.Estat) { return $false }
+    foreach ($t in (Termes-Cerca $script:Cerca.afegir)) { if (-not $f.Text.Contains($t)) { return $false } }
+    return $true
+}
+$script:VistaInst = [System.Windows.Data.CollectionViewSource]::GetDefaultView($script:FilesInst)
+$script:VistaInst.Filter = [Predicate[object]]{
+    param($p)
+    if ($p.Sistema -and -not $UI.chkSistema.IsChecked) { return $false }
+    foreach ($t in (Termes-Cerca $script:Cerca.installades)) { if (-not $p.Text.Contains($t)) { return $false } }
+    return $true
+}
+$UI.dgImp.ItemsSource = $script:VistaImp
+$UI.dgInst.ItemsSource = $script:VistaInst
+
+function Bombejar { $Finestra.Dispatcher.Invoke([Action] {}, [System.Windows.Threading.DispatcherPriority]::Background) }
+
+function Avis([string]$Text, [bool]$EsError = $false) {
+    $UI.txtToast.Text = $Text
+    $UI.toast.Background = $(if ($EsError) { '#A4262C' } else { '#1B3A6B' })
+    $UI.toast.Visibility = 'Visible'
+    if ($script:Temporitzador) { $script:Temporitzador.Stop() }
+    $script:Temporitzador = New-Object System.Windows.Threading.DispatcherTimer
+    $script:Temporitzador.Interval = [TimeSpan]::FromSeconds($(if ($EsError) { 8 } else { 4 }))
+    $script:Temporitzador.Add_Tick({ $UI.toast.Visibility = 'Collapsed'; $script:Temporitzador.Stop() })
+    $script:Temporitzador.Start()
+}
+
+function Pl([int]$N, [string]$U, [string]$P) { if ($N -eq 1) { return "$N $U" } return "$N $P" }
+
+function Pintar {
+    $script:VistaImp.Refresh()
+    $script:VistaInst.Refresh()
+
+    $visibles = @($script:VistaImp | ForEach-Object { $_ })
+    $totes = @($script:Files | Where-Object { $_.Dades.instalable }).Count
+    $UI.txtSubAfegir.Text = '{0} · GLPI' -f (Pl $visibles.Count 'impressora' 'impressores')
+    $nSel = @($script:Files | Where-Object { $_.Sel }).Count
+    if (-not $script:Ocupat) {
+        $UI.txtSel.Text = $(if ($nSel) { Pl $nSel 'impressora seleccionada' 'impressores seleccionades' } else { 'Cap impressora seleccionada' })
+    }
+    $UI.btnInstallar.IsEnabled = ($nSel -gt 0 -and -not $script:Ocupat)
+    $UI.btnDesmarca.IsEnabled = ($nSel -gt 0 -and -not $script:Ocupat)
+    $UI.btnSelVisibles.IsEnabled = -not $script:Ocupat
+
+    $totalInst = @($script:FilesInst | Where-Object { $UI.chkSistema.IsChecked -or -not $_.Sistema }).Count
+    $visInst = @($script:VistaInst | ForEach-Object { $_ }).Count
+    $UI.txtSubInst.Text = '{0} · {1}' -f $env:COMPUTERNAME, $(if ($visInst -lt $totalInst) { "$visInst de $(Pl $totalInst 'impressora' 'impressores') (filtrades)" } else { Pl $totalInst 'impressora' 'impressores' })
+    $nSelI = @($script:FilesInst | Where-Object { $_.Sel }).Count
+    if (-not $script:Ocupat) {
+        $UI.txtSelInst.Text = $(if ($nSelI) { Pl $nSelI 'impressora seleccionada' 'impressores seleccionades' } else { 'Cap impressora seleccionada' })
+    }
+    $UI.btnEsborrar.IsEnabled = ($nSelI -gt 0 -and -not $script:Ocupat)
+    $UI.btnDesmarcaInst.IsEnabled = ($nSelI -gt 0 -and -not $script:Ocupat)
+
+    $UI.nAfegir.Text = [string]$totes
+    $UI.nInst.Text = [string]@($script:FilesInst | Where-Object { -not $_.Sistema }).Count
+    if ($script:EstatCtrl) {
+        $falten = @($script:EstatCtrl | Where-Object { $_.usos -gt 0 -and -not $_.installat -and -not $_.paquet }).Count
+        $UI.nCtrl.Text = $(if ($falten) { "$falten falten" } else { 'OK' })
+        $UI.nCtrl.Foreground = $(if ($falten) { '#C50F1F' } else { '#616161' })
+    }
+    $codi = Llegir-CodiDesat
+    $UI.btnCodi.Content = $(if ($codi) { "Codi Sharp: $codi" } else { 'Codi Sharp: (sense codi)' })
+    $UI.btnNetejaCerca.Visibility = $(if ($UI.txtCerca.Text) { 'Visible' } else { 'Collapsed' })
+    $UI.txtCercaPista.Visibility = $(if ($UI.txtCerca.Text) { 'Collapsed' } else { 'Visible' })
+}
+
+function Pintar-Ubicacions {
+    $grups = $script:Files | Where-Object { $_.Dades.instalable -or $UI.chkSenseIp.IsChecked } |
+        Group-Object { $(if ($_.Dades.oficinaCurta) { $_.Dades.oficinaCurta } else { '(sense ubicació)' }) } | Sort-Object Name
+    $items = New-Object System.Collections.ArrayList
+    [void]$items.Add([pscustomobject]@{ Nom = 'Totes'; N = ''; Valor = '' })
+    foreach ($g in $grups) { [void]$items.Add([pscustomobject]@{ Nom = $g.Name; N = $g.Count; Valor = $g.Name }) }
+    $UI.lbUbicacions.ItemsSource = $items
+}
+
+function Pintar-Controladors([bool]$Refresca) {
+    $Finestra.Cursor = [System.Windows.Input.Cursors]::Wait; Bombejar
+    try {
+        $llista = Estat-Controladors $Refresca
+        $items = New-Object System.Collections.ArrayList
+        foreach ($c in $llista) {
+            $o = [pscustomobject]$c
+            if ($c.installat) { $col = $Colors.ok; $t = 'Instal·lat'; $k = "Controlador a l'equip"; $v = $c.installat }
+            elseif ($c.paquet) { $col = $Colors.act; $t = 'A punt'; $k = "S'instal·larà quan calgui, des de"; $v = $c.paquet }
+            elseif ($c.usos -gt 0) { $col = $Colors.err; $t = 'Falta'; $k = 'Cal descarregar-lo i descomprimir-lo a'; $v = $c.carpeta }
+            else { $col = $Colors.none; $t = 'No cal'; $k = 'Carpeta'; $v = $c.carpeta }
+            $o | Add-Member -NotePropertyName EstatText -NotePropertyValue $t
+            $o | Add-Member -NotePropertyName EstatFons -NotePropertyValue $col[0]
+            $o | Add-Member -NotePropertyName EstatColor -NotePropertyValue $col[1]
+            $o | Add-Member -NotePropertyName DetallK -NotePropertyValue $k
+            $o | Add-Member -NotePropertyName DetallV -NotePropertyValue $v
+            [void]$items.Add($o)
+        }
+        $script:EstatCtrl = $llista
+        $UI.icCtrl.ItemsSource = $items
+    } catch { Avis $_.Exception.Message $true }
+    finally { $Finestra.Cursor = $null }
+    Pintar
+}
+
+function Canviar-Vista([string]$V) {
+    $script:Cerca[$script:Vista] = $UI.txtCerca.Text
+    $script:Vista = $V
+    $UI.pnlAfegir.Visibility = $(if ($V -eq 'afegir') { 'Visible' } else { 'Collapsed' })
+    $UI.pnlInst.Visibility = $(if ($V -eq 'installades') { 'Visible' } else { 'Collapsed' })
+    $UI.pnlCtrl.Visibility = $(if ($V -eq 'controladors') { 'Visible' } else { 'Collapsed' })
+    $UI.txtCerca.IsEnabled = ($V -ne 'controladors')
+    $UI.txtCerca.Text = $(if ($V -eq 'controladors') { '' } else { $script:Cerca[$V] })
+    $UI.txtCercaPista.Text = switch ($V) {
+        'afegir' { 'Cerca per ubicació, nom, model o IP...' }
+        'installades' { 'Cerca entre les impressores instal·lades...' }
+        default { "La cerca no s'aplica als controladors" }
+    }
+    if ($V -eq 'controladors' -and -not $script:EstatCtrl) { Pintar-Controladors $false }
+    Pintar
+}
+
+function Posar-Ocupat([bool]$Si) {
+    $script:Ocupat = $Si
+    $Finestra.Cursor = $(if ($Si) { [System.Windows.Input.Cursors]::Wait } else { $null })
+    $UI.pbProg.Visibility = $(if ($Si) { 'Visible' } else { 'Collapsed' })
+    foreach ($f in $script:Files) { Actualitzar-Fila $f }
+    foreach ($p in $script:FilesInst) { $p.Seleccionable = (-not $p.Sistema -and -not $Si) }
+}
+
+# --------------------------------------------------------------- diàlegs -----
+function Confirmar([string]$Text, [string]$Titol) {
+    return ([System.Windows.MessageBox]::Show($Finestra, $Text, $Titol, 'YesNo', 'Question') -eq 'Yes')
+}
+
+function Demanar-Codi([string]$Titol, [string]$Text) {
+    [xml]$x = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Width="480" SizeToContent="Height" WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
+        FontFamily="Segoe UI" FontSize="13" ShowInTaskbar="False">
+  <StackPanel Margin="20,16">
+    <TextBlock x:Name="tTitol" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,10"/>
+    <TextBlock x:Name="tText" TextWrapping="Wrap" Margin="0,0,0,12"/>
+    <TextBlock Text="Codi d'usuari" FontWeight="SemiBold" Margin="0,0,0,4"/>
+    <TextBox x:Name="tCodi" Height="34" FontSize="16" FontFamily="Consolas" VerticalContentAlignment="Center" Padding="8,0" MaxLength="32"/>
+    <TextBlock x:Name="tPeu" TextWrapping="Wrap" Foreground="#616161" FontSize="12" Margin="0,8,0,0"/>
+    <TextBlock x:Name="tErr" Foreground="#C50F1F" FontSize="12" Margin="0,6,0,0"/>
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
+      <Button x:Name="bCancel" Content="Cancel·la" Width="100" Height="32" IsCancel="True"/>
+      <Button x:Name="bOk" Content="D'acord" Width="100" Height="32" Margin="8,0,0,0" IsDefault="True"
+              Background="#1B3A6B" Foreground="White" BorderBrush="#1B3A6B"/>
+    </StackPanel>
+  </StackPanel>
+</Window>
+'@
+    $w = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $x))
+    $w.Owner = $Finestra
+    $w.Title = 'Impressores CPNL'
+    $w.FindName('tTitol').Text = $Titol
+    $w.FindName('tText').Text = $Text
+    $w.FindName('tPeu').Text = "Les Sharp es configuren amb ""Només retenir"" i ""Nom d'usuari"" = aquest codi. Es desa per a l'usuari $Usuari i es fa servir per a totes les seves Sharp."
+    $tCodi = $w.FindName('tCodi')
+    $tCodi.Text = (Llegir-CodiDesat)
+    $script:CodiResultat = $null
+    $w.FindName('bOk').Add_Click({
+        $v = $tCodi.Text.Trim()
+        if ($v -and $v -notmatch '^[\w.@-]{1,32}$') { $w.FindName('tErr').Text = 'Només lletres, números i . @ - _ (màxim 32).'; return }
+        $script:CodiResultat = $v
+        $w.DialogResult = $true
+    })
+    $w.Add_ContentRendered({ $tCodi.Focus(); $tCodi.SelectAll() })
+    if ($w.ShowDialog()) { return $script:CodiResultat }
+    return $null
+}
+
+# --------------------------------------------------------------- accions -----
+function Accio-Installar {
+    $sel = @($script:Files | Where-Object { $_.Sel -and $_.Seleccionable })
+    if (-not $sel.Count) { return }
+    $senseMarca = @($sel | Where-Object { -not (Marca-Efectiva $_) })
+    if ($senseMarca.Count) { Avis ("Tria la marca de {0} abans d'instal·lar." -f (Pl $senseMarca.Count 'impressora' 'impressores')) $true; return }
+
+    $ambCodi = @($Config.marques | Where-Object { $_.retencio } | ForEach-Object { $_.clau })
+    if (-not (Llegir-CodiDesat) -and @($sel | Where-Object { $ambCodi -contains (Marca-Efectiva $_) }).Count) {
+        $codi = Demanar-Codi 'Codi per a les Sharp' "Has seleccionat impressores Sharp. Escriu el codi d'usuari que fas servir per recollir els treballs retinguts (el pots deixar buit i posar-lo més tard)."
+        if ($null -eq $codi) { return }
+        if ($codi) { try { Desar-Codi $codi } catch { Avis $_.Exception.Message $true; return } }
+    }
+
+    Posar-Ocupat $true
+    $ok = 0; $err = 0; $i = 0
+    foreach ($f in $sel) {
+        $i++
+        $f.Estat = 'treball'; Actualitzar-Fila $f
+        $UI.txtSel.Text = "Instal·lant $i de $($sel.Count)..."
+        $UI.pbProg.Value = 100 * ($i - 1) / $sel.Count
+        Pintar; Bombejar
+        try {
+            $f.Missatge = Installar-Impressora $f.Id (Marca-Efectiva $f)
+            $f.Estat = 'ok'; $f.Sel = $false; $ok++
+        } catch {
+            $f.Missatge = $_.Exception.Message; $f.Estat = 'err'; $err++
+            Escriure-Registre ("ERROR instal·lant {0}: {1}" -f $f.Id, $_.Exception.Message)
+        }
+    }
+    $UI.pbProg.Value = 100
+    Recarregar-Installades
+    Posar-Ocupat $false
+    Pintar
+    if ($err) { Avis ("{0}{1}. Mira la columna Estat." -f $(if ($ok) { (Pl $ok 'instal·lada' 'instal·lades') + ', ' } else { '' }), (Pl $err 'error' 'errors')) $true }
+    else { Avis ((Pl $ok 'impressora instal·lada' 'impressores instal·lades') + '.') }
+    if ($err -and $script:EstatCtrl) { Pintar-Controladors $true }
+}
+
+function Accio-Esborrar([object[]]$Llista) {
+    if (-not $Llista.Count) { return }
+    $noms = ($Llista | ForEach-Object { '  - ' + $_.Nom }) -join "`n"
+    $text = "S'esborraran d'aquest equip:`n`n$noms`n`nTambé s'esborra el port TCP/IP si no el fa servir cap altra impressora. El controlador es manté."
+    if (-not (Confirmar $text 'Esborrar impressores')) { return }
+    Posar-Ocupat $true
+    $ok = 0; $err = 0; $i = 0
+    foreach ($p in $Llista) {
+        $i++
+        $UI.txtSelInst.Text = "Esborrant $i de $($Llista.Count)..."
+        Pintar; Bombejar
+        try { [void](Esborrar-Impressora $p.Nom); $ok++ }
+        catch {
+            $p.EstatMsg = $_.Exception.Message; $err++
+            Escriure-Registre ("ERROR esborrant '{0}': {1}" -f $p.Nom, $_.Exception.Message)
+        }
+    }
+    $errors = @{}; foreach ($p in $Llista) { if ($p.EstatMsg) { $errors[$p.Nom] = $p.EstatMsg } }
+    Recarregar-Installades
+    foreach ($p in $script:FilesInst) { if ($errors.ContainsKey($p.Nom)) { $p.EstatMsg = $errors[$p.Nom] } }
+    foreach ($f in $script:Files) { if ($f.Estat -eq 'ok' -and -not $f.Installada) { $f.Estat = ''; Actualitzar-Fila $f } }
+    Posar-Ocupat $false
+    Pintar
+    if ($err) { Avis ("{0} esborrades, {1}." -f $ok, (Pl $err 'error' 'errors')) $true }
+    else { Avis ((Pl $ok 'impressora esborrada' 'impressores esborrades') + '.') }
+}
+
+function Accio-Corregir($P) {
+    if (-not (Confirmar ("Canviar el controlador de ""{0}""?`n`nAra: {1}`nSegons el model de GLPI: {2}`n`nLa impressora es manté (nom i port); només canvia el controlador." -f $P.Nom, $P.Controlador, $P.Esperat) 'Canviar el controlador')) { return }
+    Posar-Ocupat $true; Pintar; Bombejar
+    try { $m = Corregir-Controlador $P.Nom; Avis $m }
+    catch { Avis $_.Exception.Message $true; Escriure-Registre ("ERROR corregint '{0}': {1}" -f $P.Nom, $_.Exception.Message) }
+    Recarregar-Installades
+    Posar-Ocupat $false
+    Pintar
+}
+
+function Accio-Codi {
+    $codi = Demanar-Codi 'Codi de les Sharp' "Es desarà el codi i s'aplicarà a totes les Sharp instal·lades en aquest equip."
+    if ($null -eq $codi) { return }
+    Posar-Ocupat $true; Pintar; Bombejar
+    try {
+        Desar-Codi $codi
+        $n = Configurar-TotesSharp $codi
+        Escriure-Registre ("Codi Sharp desat per a {0}; aplicat a {1} impressores" -f $Usuari, $n)
+        Avis ("Codi desat i aplicat a {0}." -f (Pl $n 'Sharp' 'Sharp'))
+    } catch { Avis $_.Exception.Message $true }
+    Posar-Ocupat $false
+    Pintar
+}
+
+# ---------------------------------------------------------- esdeveniments ----
+$UI.rbAfegir.Add_Checked({ Canviar-Vista 'afegir' })
+$UI.rbInst.Add_Checked({ Canviar-Vista 'installades' })
+$UI.rbCtrl.Add_Checked({ Canviar-Vista 'controladors' })
+
+$UI.txtCerca.Add_TextChanged({
+    if ($script:Vista -ne 'controladors') { $script:Cerca[$script:Vista] = $UI.txtCerca.Text }
+    Pintar
+})
+$UI.txtCerca.Add_KeyDown({ param($s, $e) if ($e.Key -eq 'Escape') { $UI.txtCerca.Text = '' } })
+$UI.btnNetejaCerca.Add_Click({ $UI.txtCerca.Text = ''; $UI.txtCerca.Focus() })
+
+$UI.lbUbicacions.Add_SelectionChanged({
+    $it = $UI.lbUbicacions.SelectedItem
+    $script:Ubicacio = $(if ($it) { $it.Valor } else { '' })
+    if ($script:Vista -ne 'afegir') { $UI.rbAfegir.IsChecked = $true } else { Pintar }
+})
+$UI.cbMarca.Add_SelectionChanged({ Pintar })
+$UI.chkAmaga.Add_Click({ Pintar })
+$UI.chkSenseIp.Add_Click({ Pintar-Ubicacions; Pintar })
+$UI.chkSistema.Add_Click({ Pintar })
+
+$UI.btnSelVisibles.Add_Click({
+    $vis = @($script:VistaImp | ForEach-Object { $_ } | Where-Object { $_.Seleccionable })
+    $totes = ($vis.Count -gt 0 -and @($vis | Where-Object { -not $_.Sel }).Count -eq 0)
+    foreach ($f in $vis) { $f.Sel = -not $totes; Actualitzar-Fila $f }
+    Pintar
+})
+$UI.btnDesmarca.Add_Click({ foreach ($f in $script:Files) { if ($f.Sel) { $f.Sel = $false; Actualitzar-Fila $f } }; Pintar })
+$UI.btnInstallar.Add_Click({ Accio-Installar })
+$UI.btnDesmarcaInst.Add_Click({ foreach ($p in $script:FilesInst) { $p.Sel = $false }; Pintar })
+$UI.btnEsborrar.Add_Click({ Accio-Esborrar @($script:FilesInst | Where-Object { $_.Sel }) })
+$UI.btnActualitza.Add_Click({ Recarregar-Installades; Pintar })
+$UI.btnCodi.Add_Click({ Accio-Codi })
+$UI.btnComprova.Add_Click({ Pintar-Controladors $true })
+
+# Clics dins les graelles (caselles i botons de cada fila)
+$GestorClic = [System.Windows.RoutedEventHandler]{
+    param($s, $e)
+    $o = $e.OriginalSource
+    if (-not ($o -is [System.Windows.UIElement]) -or -not $o.Uid) { return }
+    $ctx = $o.DataContext
+    switch ($o.Uid) {
+        'chk' {
+            if ($script:Ocupat -or -not $ctx.Seleccionable) { return }
+            $ctx.Sel = [bool]$o.IsChecked
+            if ($ctx.PSObject.Properties['Dades']) { $ctx.Estat = ''; Actualitzar-Fila $ctx }
+            Pintar
+        }
+        'selgrup' {
+            if ($script:Ocupat) { return }
+            $fs = @($script:VistaImp | ForEach-Object { $_ } | Where-Object { $_.Grup -eq [string]$o.Tag -and $_.Seleccionable })
+            $totes = ($fs.Count -gt 0 -and @($fs | Where-Object { -not $_.Sel }).Count -eq 0)
+            foreach ($f in $fs) { $f.Sel = -not $totes; Actualitzar-Fila $f }
+            Pintar
+        }
+        'esborra' { if (-not $script:Ocupat) { Accio-Esborrar @($ctx) } }
+        'corregeix' { if (-not $script:Ocupat) { Accio-Corregir $ctx } }
+        'descarrega' { if ($o.Tag) { Start-Process ([string]$o.Tag) } }
+    }
+}
+$ClicBoto = [System.Windows.Controls.Primitives.ButtonBase]::ClickEvent
+$UI.dgImp.AddHandler($ClicBoto, $GestorClic)
+$UI.dgInst.AddHandler($ClicBoto, $GestorClic)
+$UI.icCtrl.AddHandler($ClicBoto, $GestorClic)
+
+# Marca triada a mà (files on GLPI no indica el fabricant)
+$UI.dgImp.AddHandler([System.Windows.Controls.Primitives.Selector]::SelectionChangedEvent, [System.Windows.Controls.SelectionChangedEventHandler]{
+    param($s, $e)
+    $cb = $e.OriginalSource
+    if (-not ($cb -is [System.Windows.Controls.ComboBox]) -or $cb.Uid -ne 'marca') { return }
+    $f = $cb.DataContext
+    $v = [string]$cb.SelectedValue
+    if (-not $f -or $f.MarcaTriada -eq $v) { return }
+    $f.MarcaTriada = $v
+    if ($v -and $f.Seleccionable) { $f.Sel = $true }
+    Actualitzar-Fila $f
+    $Finestra.Dispatcher.BeginInvoke([Action] { Pintar }) | Out-Null
+})
+
+# ================================================================== INICI ==
+$UI.txtUsuari.Text = '{0}  ·  {1}' -f $env:COMPUTERNAME, $Usuari
+$UI.txtUsuari.ToolTip = "Equip: $env:COMPUTERNAME`nUsuari: $Usuari`nAdministrador: $env:USERDOMAIN\$env:USERNAME"
+$UI.txtInfoCtrl.Text = "Quan s'instal·la una impressora, es fa servir el controlador genèric de la marca si ja és a l'equip. " +
+    "Si no hi és, es busca a la carpeta drivers\<MARCA> i s'instal·la. Els paquets han d'estar descomprimits (amb els fitxers .inf): " +
+    "si el fabricant el dona en .exe o .zip, descomprimeix-lo amb 7-Zip dins la carpeta de la marca.`nCarpeta: $Controladors"
+
+$llistaMarques = New-Object System.Collections.ArrayList
+foreach ($m in $Config.marques) { [void]$llistaMarques.Add([pscustomobject]@{ clau = $m.clau; nom = $m.nom }) }
+$Finestra.DataContext = [pscustomobject]@{ Marques = $llistaMarques }
+$filtreMarques = New-Object System.Collections.ArrayList
+[void]$filtreMarques.Add([pscustomobject]@{ clau = ''; nom = 'Totes les marques' })
+$usades = @($script:Impressores | ForEach-Object { $_.marca } | Where-Object { $_ } | Select-Object -Unique)
+foreach ($m in $llistaMarques) { if ($usades -contains $m.clau) { [void]$filtreMarques.Add($m) } }
+$UI.cbMarca.ItemsSource = $filtreMarques
+$UI.cbMarca.DisplayMemberPath = 'nom'
+$UI.cbMarca.SelectedValuePath = 'clau'
+$UI.cbMarca.SelectedIndex = 0
+
+Recarregar-Installades
+Crear-Files
+Pintar-Ubicacions
+Pintar
+
+$Finestra.Add_ContentRendered({
+    if ($script:ErrorGlpi) { Avis ("No s'han pogut llegir les impressores de GLPI: " + $script:ErrorGlpi) $true }
+    $UI.txtCerca.Focus()
+    Pintar-Controladors $false
+})
+$Finestra.Add_KeyDown({
+    param($s, $e)
+    if ($e.Key -eq 'Oem2' -or $e.Key -eq 'Divide') {
+        if (-not ($UI.txtCerca.IsKeyboardFocusWithin)) { $UI.txtCerca.Focus(); $e.Handled = $true }
+    }
+})
+
+Escriure-Registre ("Inici de sessió a {0}" -f $env:COMPUTERNAME)
+[void]$Finestra.ShowDialog()
+Escriure-Registre 'Fi de sessió'

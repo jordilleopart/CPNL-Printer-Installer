@@ -1,0 +1,5 @@
+﻿Controlador genèric de HP: HP Universal Print Driver (UPD) PCL 6
+Pàgina de descàrrega: https://www.hp.com/go/upd
+
+Descarrega el paquet de Windows 64 bits i descomprimeix-lo dins aquesta carpeta
+(amb 7-Zip si és un .exe o .zip). L'aplicació busca els fitxers .inf a qualsevol subcarpeta.
