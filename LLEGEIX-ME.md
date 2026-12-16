@@ -136,16 +136,12 @@ Abans d'escriure guarda una còpia del JSON antic (`impressores.anterior.json`) 
 
 | Fitxer | Què fa |
 |---|---|
-| `Instalar.ps1` | Programa principal: demana permís d'administrador, llegeix les dades, coordina les tres pantalles i en mode `-SenseFinestres` fa la instal·lació. |
-| `Finestra.ps1` | Les finestres: selecció d'oficines, selecció d'impressores i estat de la instal·lació. |
-| `Proces.ps1` | `Install-Delegacio`: instal·la totes les impressores SHARP, RICOH, HP, EPSON i LEXMARK d'una delegació. També tria la carpeta de registres. |
-| `Motor.ps1` | `Install-Controlador` (una vegada per model), `Install-Impressora` (port + cua) i `Invoke-Impressora` (no s'atura si falla). |
-| `Dades.ps1` | Llegeix el JSON, valida, cerca per nom sense accents ni majúscules, resol els models (`C31`, `M36`, `C36`) i construeix els noms. |
-| `Registre.ps1` | Escriu el registre per pantalla i a fitxer, i el resum final. |
+| `Instalar.ps1` | Punt d'entrada únic de la instal·lació; incorpora finestres, procés, motor, dades i registre. |
+| `Dades.ps1`, `Motor.ps1`, `Proces.ps1`, `Registre.ps1` i `Finestra.ps1` | Còpies de les funcions compartides que `Comprova.ps1` necessita; no es carreguen durant la instal·lació normal. |
 | `Comprova.ps1` | Revisió de l'ordinador i de les dades. No instal·la res. |
 | `Converteix-CsvAJson.ps1` | Passa el CSV de l'Excel al JSON. |
 
-Per **afegir un model SHARP nou**: afegiu-lo a la taula `$script:ModelsSharp` al principi de `Dades.ps1` (abreviatura → nom exacte del controlador tal com surt a l'INF) i comproveu amb `Comprova.ps1` que l'INF el declara. Els scripts es desen en UTF-8 **amb BOM** i salts de línia de Windows (CRLF), perquè Windows PowerShell 5.1 llegeixi bé els accents.
+Per **afegir un model SHARP nou**: afegiu-lo a les taules `$script:ModelsSharp` de `Instalar.ps1` i `Dades.ps1` (abreviatura → nom exacte del controlador tal com surt a l'INF) i comproveu amb `Comprova.ps1` que l'INF el declara. Els scripts es desen en UTF-8 **amb BOM** i salts de línia de Windows (CRLF), perquè Windows PowerShell 5.1 llegeixi bé els accents.
 
 ## Registres
 

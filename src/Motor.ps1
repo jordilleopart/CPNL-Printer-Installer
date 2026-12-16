@@ -92,7 +92,21 @@ function Install-Impressora {
     # PAS 2: si la impressora ja existeix, s'elimina (només aquest nom exacte)
     if (Get-Printer -Name $Nom -ErrorAction SilentlyContinue) {
         Write-Registre -Nivell INFO -Text "La impressora '$Nom' ja existeix: s'elimina."
-        if (-not $script:Simulacio) { Remove-Printer -Name $Nom -ErrorAction Stop }
+        if (-not $script:Simulacio) {
+            Remove-Printer -Name $Nom -ErrorAction Stop
+            # El spooler pot trigar uns instants a confirmar que la cua ja no existeix.
+            $eliminada = $false
+            for ($intent = 0; $intent -lt 20; $intent++) {
+                if (-not (Get-Printer -Name $Nom -ErrorAction SilentlyContinue)) {
+                    $eliminada = $true
+                    break
+                }
+                Start-Sleep -Milliseconds 250
+            }
+            if (-not $eliminada) {
+                throw "Windows no ha confirmat l'eliminació de la impressora '$Nom'."
+            }
+        }
     }
 
     # PAS 3: port TCP/IP (RAW, 9100 per defecte), només si no existeix

@@ -112,12 +112,14 @@ d'aquella oficina i pot crear cues noves als ordinadors. Abans de fer-ho:
 Només cal modificar `Dades.ps1` si el nou model té un controlador diferent als
 models C31, M36 i C36.
 
-1. Obre `src/Dades.ps1`.
+1. Obre `src/Instalar.ps1`.
 2. Afegiu l'abreviatura i el nom exacte que mostra l'INF a `$script:ModelsSharp`.
 3. Comprova que el mateix nom apareix a
    `controladors\SHARP_Driver\PCL6\64bit\su3emesp.inf`.
-4. Executa `.\src\Comprova.ps1`.
-5. Executa una simulació amb una impressora de prova.
+4. Repeteix la mateixa entrada a `src/Dades.ps1`, que conserva les funcions
+   compartides que necessita `Comprova.ps1`.
+5. Executa `.\src\Comprova.ps1`.
+6. Executa una simulació amb una impressora de prova.
 
 Exemple:
 
@@ -128,6 +130,10 @@ $script:ModelsSharp = @{
     'C36' = 'SHARP BP-70C36 PCL6'
 }
 ```
+
+`Instalar.ps1` és el fitxer que utilitza la instal·lació normal. La duplicació
+de la taula a `Dades.ps1` és necessària perquè `Comprova.ps1` funcioni de forma
+independent; mantén sempre les dues taules sincronitzades.
 
 Si el model no apareix a l'INF, cal obtenir i validar el paquet de controlador
 correcte abans de distribuir l'eina.

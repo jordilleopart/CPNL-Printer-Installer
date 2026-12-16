@@ -137,16 +137,18 @@ actualitzacions i desplegament silenciós.
 
 | Ruta | Descripció |
 |---|---|
-| [`src/Instalar.ps1`](src/Instalar.ps1) | Punt d'entrada i flux principal |
-| [`src/Dades.ps1`](src/Dades.ps1) | Lectura, validació i resolució de models |
-| [`src/Motor.ps1`](src/Motor.ps1) | Instal·lació de controladors, ports i impressores |
-| [`src/Proces.ps1`](src/Proces.ps1) | Processament d'una delegació |
-| [`src/Finestra.ps1`](src/Finestra.ps1) | Pantalles de selecció i estat de la instal·lació |
+| [`src/Instalar.ps1`](src/Instalar.ps1) | Punt d'entrada i flux complet d'instal·lació en un sol fitxer |
 | [`src/Comprova.ps1`](src/Comprova.ps1) | Diagnòstic sense instal·lar res |
+| [`src/Converteix-CsvAJson.ps1`](src/Converteix-CsvAJson.ps1) | Conversió independent de CSV a JSON |
+| [`src/Entra.ps1`](src/Entra.ps1) | Funcionalitat independent d'integració amb Entra ID |
 | [`dades/`](dades/) | Fitxers JSON de configuració |
 | [`controladors/`](controladors/) | Paquets de controladors |
 | [`proves/`](proves/) | Dades i scripts de prova |
 | [`MANTENIMENT.md`](MANTENIMENT.md) | Procediment per afegir oficines, impressores i versions |
+
+Els fitxers `Dades.ps1`, `Motor.ps1`, `Proces.ps1`, `Registre.ps1` i
+`Finestra.ps1` es conserven perquè `Comprova.ps1` els utilitza. La instal·lació
+normal no els carrega: tot el flux d'instal·lació és dins de `Instalar.ps1`.
 
 Els registres es guarden a `logs\registre_AAAAMMDD_HHMMSS.log`. Si la carpeta
 no es pot escriure, l'eina utilitza `%TEMP%\ImpressoresSEU_logs`.
