@@ -472,7 +472,7 @@ function Carregar-Impressores {
             $printer = $printers[$i]
             $location = Netejar (Get-GlpiDisplayValue (Get-GlpiPropertyValue $printer @('locations_id', 'location', 'Ubicació', 'ubicacio')))
             $manufacturer = Netejar (Get-GlpiDisplayValue (Get-GlpiPropertyValue $printer @('manufacturer_id', 'manufacturers_id', 'manufacturer', 'Fabricant')))
-            $modelOriginal = Netejar (Get-GlpiDisplayValue (Get-GlpiPropertyValue $printer @('printermodel_id', 'models_id', 'model', 'Model')))
+            $modelOriginal = Netejar (Get-GlpiDisplayValue (Get-GlpiPropertyValue $printer @('printermodels_id', 'printermodel_id', 'models_id', 'model', 'Model')))
             $name = Netejar (Get-GlpiDisplayValue (Get-GlpiPropertyValue $printer @('name', 'Nom')))
             $serial = Netejar (Get-GlpiDisplayValue (Get-GlpiPropertyValue $printer @('serial', 'Serial')))
             $notes = Netejar (Get-GlpiDisplayValue (Get-GlpiPropertyValue $printer @('comments', 'comment', 'notes')))
@@ -491,7 +491,12 @@ function Carregar-Impressores {
 
             $locationShort = $location -replace '(?i)^CONSORCI PER (LA )?NORMALITZACI[OÓ] LING[UÜ][IÍ]STICA\s*[-–]\s*', ''
             $locationShort = Netejar $locationShort
-            $windowsName = Netejar (("{0} - {1}" -f $locationShort, $label) -replace '[\\,!]', ' ')
+            $brand = Detectar-Marca ("{0} {1} {2}" -f $manufacturer, $modelOriginal, $name)
+            $brandName = if ($brand) { $brand } else { $manufacturer }
+            $nameParts = @($brandName, $model, $locationShort) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+            $windowsName = $nameParts -join ' '
+            if ($notes) { $windowsName += " - $notes" }
+            $windowsName = Netejar ($windowsName -replace '[\\,!]', ' ')
             if ($windowsName.Length -gt 120) { $windowsName = $windowsName.Substring(0, 120).Trim() }
             $printerId = Get-GlpiDisplayValue (Get-GlpiPropertyValue $printer @('id'))
 
@@ -509,7 +514,8 @@ function Carregar-Impressores {
                 notes         = $notes
                 etiqueta      = $label
                 nomImpressora = $windowsName
-                marca         = (Detectar-Marca ("{0} {1} {2}" -f $manufacturer, $modelOriginal, $name))
+                marca         = $brand
+                marcaNom      = $brandName
                 avis          = $(if (-not $ipOk) { 'Sense IP' } else { '' })
                 instalable    = $ipOk
             })
@@ -529,7 +535,18 @@ function Carregar-Impressores {
         }
     }
 
-    # Noms repetits: s'hi afegeix la IP perquè a Windows han de ser únics.
+    # Sense comentari, els mateixos models a la mateixa ubicació es numeren.
+    $grupsSenseComentari = $llista |
+        Where-Object { -not $_.notes } |
+        Group-Object { @($_.marcaNom, $_.model, $_.oficinaCurta) -join [char]31 } |
+        Where-Object { $_.Count -gt 1 }
+    foreach ($g in $grupsSenseComentari) {
+        for ($i = 0; $i -lt $g.Count; $i++) {
+            $g.Group[$i].nomImpressora = '{0} {1}' -f $g.Group[$i].nomImpressora, ($i + 1)
+        }
+    }
+
+    # Qualsevol col·lisió restant rep la IP perquè els noms de Windows siguin únics.
     $grups = $llista | Group-Object { $_.nomImpressora } | Where-Object { $_.Count -gt 1 }
     foreach ($g in $grups) {
         foreach ($e in $g.Group) { if ($e.ip) { $e.nomImpressora = "{0} ({1})" -f $e.nomImpressora, $e.ip } }
@@ -1094,8 +1111,7 @@ function Esborrar-Impressora([string]$Nom) {
                   <DataTemplate>
                     <StackPanel>
                       <TextBlock Text="{Binding Etiqueta}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
-                      <TextBlock Text="{Binding Detall}" Foreground="#616161" FontSize="12" TextTrimming="CharacterEllipsis" ToolTip="Nom que tindrà a Windows"/>
-                      <TextBlock Text="{Binding Notes}" Visibility="{Binding VisNotes}" Foreground="#616161" FontSize="11" TextTrimming="CharacterEllipsis"/>
+                      <TextBlock Text="{Binding NomOriginal}" Visibility="{Binding VisNomOriginal}" Foreground="#616161" FontSize="11" TextTrimming="CharacterEllipsis"/>
                     </StackPanel>
                   </DataTemplate>
                 </DataGridTemplateColumn.CellTemplate>
@@ -1352,14 +1368,12 @@ function Actualitzar-Fila($F) {
 function Crear-Files {
     $script:Files.Clear()
     foreach ($d in $script:Impressores) {
-        $detall = $d.nomImpressora
-        if ($d.model) { $detall = $d.model + '  ·  ' + $detall }
         $f = [pscustomobject]@{
             Id = $d.id; Dades = $d
             Grup = $d.oficinaCurta
-            Etiqueta = $d.etiqueta; Detall = $detall
-            Notes = $d.notes
-            VisNotes = $(if ($d.notes) { 'Visible' } else { 'Collapsed' })
+            Etiqueta = $d.nomImpressora
+            NomOriginal = $d.nomGlpi
+            VisNomOriginal = $(if ($d.nomGlpi) { 'Visible' } else { 'Collapsed' })
             IP = $(if ($d.ip) { $d.ip } else { '—' })
             MarcaNom = (Nom-Marca $d.marca); MarcaTriada = ''
             VisMarca = $(if ($d.marca -or -not $d.instalable) { 'Visible' } else { 'Collapsed' })
