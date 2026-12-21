@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     Impressores CPNL: afegeix i esborra impressores TCP/IP a partir de GLPI.
@@ -437,6 +437,9 @@ function Get-GlpiPrinters([hashtable]$Headers) {
 }
 
 function Carregar-Impressores {
+    $script:CodiGlpi = ''
+    $script:UsuariGlpiTrobat = $false
+    $script:ConsultaUsuariGlpiFallida = $false
     if ([string]::IsNullOrWhiteSpace($GlpiBaseUrl)) { throw "Configura l'URL de l'API GLPI a 'glpi.baseUrl' o a GLPI_BASE_URL." }
     if ([string]::IsNullOrWhiteSpace($GlpiUserToken)) { throw "Falta el user_token de GLPI. Configura 'glpi.userToken' o GLPI_USER_TOKEN." }
     $uriBase = $null
@@ -467,6 +470,42 @@ function Carregar-Impressores {
         }
 
         $headers['Session-Token'] = $tokenSessio
+        try {
+            $login = $Usuari.Split('\')[-1]
+            if ([string]::IsNullOrWhiteSpace($login)) { throw "No s'ha pogut determinar el nom d'usuari per consultar GLPI." }
+            $loginCodificat = [System.Uri]::EscapeDataString($login)
+            $uriUsuari = '{0}/User/?searchText[name]={1}' -f $GlpiBaseUrl.TrimEnd('/'), $loginCodificat
+            while ($true) {
+                $response = Invoke-GlpiGet -Uri $uriUsuari -Headers $headers
+                $usuaris = ConvertFrom-Json -InputObject $response.Content
+                if ($null -eq $usuaris) { $usuaris = @() }
+                elseif ($usuaris -isnot [System.Array]) { $usuaris = @($usuaris) }
+                $usuariGlpi = $usuaris | Where-Object { ([string](Get-GlpiPropertyValue $_ @('name'))) -eq $login } | Select-Object -First 1
+                if ($usuariGlpi) {
+                    $script:UsuariGlpiTrobat = $true
+                    $idUsuari = [string](Get-GlpiPropertyValue $usuariGlpi @('id'))
+                    if ([string]::IsNullOrWhiteSpace($idUsuari)) { throw "GLPI no ha retornat l'ID de l'usuari '$login'." }
+                    $uriDetallUsuari = '{0}/User/{1}' -f $GlpiBaseUrl.TrimEnd('/'), [System.Uri]::EscapeDataString($idUsuari)
+                    $responseDetallUsuari = Invoke-GlpiGet -Uri $uriDetallUsuari -Headers $headers
+                    $detallUsuari = ConvertFrom-Json -InputObject $responseDetallUsuari.Content
+                    $script:CodiGlpi = ([string](Get-GlpiPropertyValue $detallUsuari @('comment'))).Trim()
+                    break
+                }
+
+                $rangeHeader = [string]$response.Headers['Content-Range']
+                if ($rangeHeader -notmatch '^\s*(\d+)-(\d+)/(\d+)\s*$') { break }
+                $rangeEnd = [int]$Matches[2]
+                $totalUsuaris = [int]$Matches[3]
+                $inici = $rangeEnd + 1
+                if ($inici -ge $totalUsuaris) { break }
+                $final = [Math]::Min($inici + $GlpiPageSize - 1, $totalUsuaris - 1)
+                $uriUsuari = '{0}/User/?searchText[name]={1}&range={2}-{3}' -f $GlpiBaseUrl.TrimEnd('/'), $loginCodificat, $inici, $final
+            }
+        }
+        catch {
+            $script:ConsultaUsuariGlpiFallida = $true
+            Escriure-Registre ("AVÍS: no s'ha pogut consultar el codi Sharp de l'usuari a GLPI: {0}" -f $_.Exception.Message)
+        }
         $printers = Get-GlpiPrinters -Headers $headers
         for ($i = 0; $i -lt $printers.Count; $i++) {
             $printer = $printers[$i]
@@ -1289,6 +1328,33 @@ try { $script:Impressores = Carregar-Impressores }
 catch {
     $script:ErrorGlpi = $_.Exception.Message
     Escriure-Registre ("ERROR llegint impressores de GLPI: {0}" -f $_.Exception.Message)
+}
+if (-not $script:ErrorGlpi) {
+    $codiDesat = Llegir-CodiDesat
+    if (-not [string]::IsNullOrEmpty($codiDesat)) {
+        Escriure-Registre 'Ja hi ha un codi Sharp desat localment; es manté.'
+    }
+    elseif ($script:CodiGlpi -match '^[\w.@-]{1,32}$') {
+        try {
+            Desar-Codi $script:CodiGlpi
+            Escriure-Registre 'Codi Sharp desat des del comentari de GLPI.'
+        }
+        catch {
+            Escriure-Registre ("AVÍS: no s'ha pogut desar el codi Sharp de GLPI: {0}" -f $_.Exception.Message)
+        }
+    }
+    elseif ($script:ConsultaUsuariGlpiFallida) {
+        Escriure-Registre 'No s''ha pogut obtenir el codi Sharp de GLPI; es demanarà si cal.'
+    }
+    elseif (-not $script:UsuariGlpiTrobat) {
+        Escriure-Registre 'No s''ha trobat l''usuari a GLPI; es demanarà el codi Sharp.'
+    }
+    elseif ([string]::IsNullOrWhiteSpace($script:CodiGlpi)) {
+        Escriure-Registre 'El comentari de l''usuari a GLPI és buit; es demanarà el codi Sharp.'
+    }
+    else {
+        Escriure-Registre 'El comentari de l''usuari a GLPI no té un format de codi Sharp vàlid; es demanarà el codi.'
+    }
 }
 $script:PerId = @{}
 foreach ($d in $script:Impressores) { $script:PerId[$d.id] = $d }
