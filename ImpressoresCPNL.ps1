@@ -1,36 +1,31 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Impressores CPNL: afegeix i esborra impressores TCP/IP a partir de GLPI.
+    Gestiona les impressores de xarxa de GLPI en un equip Windows.
 
 .DESCRIPTION
-    Aplicació PowerShell amb finestra (WPF), amb l'aspecte de SIS Plan. Tot en un sol fitxer.
-    - Llista les impressores de GLPI agrupades per ubicació, amb cerca (ubicació, nom, model, IP),
-      filtre per ubicació i per marca.
-    - Instal·la les seleccionades: controlador genèric de la marca (si cal, des de drivers\<MARCA> amb
-      pnputil), port Standard TCP/IP i impressora. A les Sharp de la família BP tria el controlador del
-      model i deixa "Només retenir" + "Nom d'usuari" amb el codi de l'usuari.
-    - Mostra les impressores de l'equip, permet esborrar-les i corregir el controlador de les Sharp.
-    - Mostra l'estat dels controladors genèrics de cada marca.
-    - Registra cada acció a %ProgramData%\CPNLImpressores\registre.log.
-    Si no s'executa com a administrador, es torna a obrir elevada (UAC). També es pot elevar amb una
-    regla d'Endpoint Privilege Management (EPM) d'Intune per a aquest .ps1 signat.
-    La configuració va incrustada més avall; config.json pot sobreescriure'n una part.
-    Les variables d'entorn GLPI tenen prioritat sobre config.json.
+    Aplicació d'escriptori PowerShell/WPF per consultar GLPI i administrar impressores al Windows local.
+    Agrupa i filtra les impressores de GLPI, recomana les de la ubicació de l'usuari, permet instal·lar-les
+    com a impressores Standard TCP/IP, i mostra/actualitza/elimina les instal·lades i comprova controladors.
+    Per a Sharp, selecciona el controlador de model quan el patró de model ho permet i configura les
+    preferències de retenció i el codi d'usuari a les preferències del controlador i al registre de l'usuari.
+    Necessita Windows PowerShell 5.1, sessió d'escriptori interactiva i privilegis d'administrador.
+    La configuració predeterminada és al script; config.json, si existeix al costat, la sobreescriu.
+    GLPI_BASE_URL, GLPI_USER_TOKEN i GLPI_APP_TOKEN tenen prioritat sobre els valors de config.json.
 
 .NOTES
-    Autor: Víctor Ferrusola Jordà
-    Data creació: 26/11/2026
-    Versió: 2.0.0
-    Categoria: Aplicacions
-    Etiquetes: Impressores, Controladors, TCP/IP, Sharp, WPF, PowerShell
-    Mòduls: PrintManagement (inclòs a Windows)
+    Dependències: Windows PowerShell 5.1, WPF i PrintManagement (integrats a Windows).
+    Efectes: requereix elevació per gestionar impressores/controladors; consulta GLPI per HTTPS/HTTP segons
+    l'URL configurada; escriu el registre i preferències al registre de Windows.
+    Registre: %ProgramData%\CPNLImpressores\registre.log.
 #>
 $ErrorActionPreference = 'Stop'
 $Carpeta = $PSScriptRoot
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xaml
 
 # ============================================================ CONFIGURACIÓ ==
+# Els offsets de retenció descriuen l'extensió privada del DEVMODE Sharp:
+# només s'escriuen després de validar-ne dmDriverExtra i la signatura, ja que depenen del controlador.
 $ConfigIncrustada = @'
 {
   "titol": "Impressores CPNL",
@@ -125,6 +120,18 @@ $ConfigIncrustada = @'
 }
 '@
 $fitxerConfig = Join-Path $Carpeta 'config.json'
+<#
+.SYNOPSIS
+Combina la configuració incrustada amb les substitucions del fitxer JSON.
+.PARAMETER Defaults
+Configuració base ja descodificada des del JSON incrustat.
+.PARAMETER Overrides
+Objecte JSON de substitucions llegit de config.json.
+.OUTPUTS
+System.Management.Automation.PSCustomObject. Configuració combinada.
+.NOTES
+Efectes laterals: modifica l'objecte Defaults; no llegeix ni escriu fitxers.
+#>
 function Merge-Config($Defaults, $Overrides) {
     if ($Overrides -isnot [System.Management.Automation.PSCustomObject]) {
         throw "El fitxer config.json ha de contenir un objecte JSON."
@@ -151,6 +158,16 @@ if (Test-Path -LiteralPath $fitxerConfig) {
     $Config = Merge-Config -Defaults $Config -Overrides $Overrides
 }
 
+<#
+.SYNOPSIS
+Resol una ruta relativa respecte a la carpeta del script.
+.PARAMETER Ruta
+Ruta absoluta o relativa que cal resoldre.
+.OUTPUTS
+System.String. Ruta resultant sense barra final.
+.NOTES
+Efectes laterals: cap.
+#>
 function Resoldre-Ruta([string]$Ruta) {
     if ([System.IO.Path]::IsPathRooted($Ruta)) { return $Ruta.TrimEnd('\') }
     return (Join-Path $Carpeta $Ruta).TrimEnd('\')
@@ -167,6 +184,8 @@ $identitat = [System.Security.Principal.WindowsIdentity]::GetCurrent()
 $esAdmin = (New-Object System.Security.Principal.WindowsPrincipal $identitat).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $esAdmin) {
     try {
+        # L'administració d'impressores i controladors és una operació de sistema; reiniciar el mateix script
+        # preserva el camí d'execució WPF a STA i delega el consentiment a UAC en lloc d'amagar la fallada.
         $politica = $(if ($Config.requereixSignatura) { 'AllSigned' } else { 'Bypass' })
         $arguments = '-NoProfile -ExecutionPolicy {0} -STA -WindowStyle Hidden -File "{1}"' -f $politica, $PSCommandPath
         Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $arguments -Verb RunAs | Out-Null
@@ -178,7 +197,8 @@ if (-not $esAdmin) {
     exit
 }
 
-# Usuari que té la sessió oberta (pot ser diferent del compte que ha elevat).
+# L'identitat elevada pot ser la d'un administrador diferent de la persona que té l'escriptori obert.
+# El SID de l'Explorer de la mateixa sessió permet llegir/escriure el seu hive HKU, no el de l'administrador.
 $Usuari = $identitat.Name
 $UsuariSid = $identitat.User.Value
 try {
@@ -197,6 +217,16 @@ $CarpetaRegistre = Join-Path $env:ProgramData 'CPNLImpressores'
 New-Item -ItemType Directory -Force -Path $CarpetaRegistre | Out-Null
 $FitxerRegistre = Join-Path $CarpetaRegistre 'registre.log'
 
+<#
+.SYNOPSIS
+Afegeix una línia amb data, usuari i acció al registre de l'aplicació.
+.PARAMETER Text
+Missatge que descriu l'acció o incidència.
+.OUTPUTS
+Cap.
+.NOTES
+Efectes laterals: afegeix text UTF-8 a %ProgramData%\CPNLImpressores\registre.log.
+#>
 function Escriure-Registre([string]$Text) {
     $linia = '{0:yyyy-MM-dd HH:mm:ss}  [{1} | admin: {2}\{3}]  {4}' -f (Get-Date), $Usuari, $env:USERDOMAIN, $env:USERNAME, $Text
     try { Add-Content -LiteralPath $FitxerRegistre -Value $linia -Encoding UTF8 } catch { }
@@ -211,6 +241,9 @@ $SeccioInf   = @{ 'AMD64' = 'NTamd64';     'ARM64' = 'NTarm64';       'x86' = 'N
 
 # ------------------------------------------- preferències d'impressió (DEVMODE) --
 # Lectura i escriptura dels valors per defecte d'una impressora (PRINTER_INFO_8 / _2).
+# Els offsets de dmSize (68) i dmDriverExtra (70) corresponen al DEVMODEW de Windows;
+# l'extensió privada del controlador comença després de dmSize i només s'ha de tocar si coincideix
+# la mida i la signatura esperades per aquesta versió del controlador Sharp.
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -227,6 +260,8 @@ public static class CpnlDevMode {
     static extern bool SetPrinter(IntPtr h, int level, IntPtr buf, int cmd);
     const int PRINTER_ALL_ACCESS = 0x000F000C;
 
+    // Obre la cua local amb accés suficient per llegir i actualitzar les preferències; el caller tanca el handle.
+    // Paràmetres: nom de la cua. Retorna: handle Winspool. Efectes laterals: reserva un handle del sistema.
     static IntPtr Obrir(string nom) {
         PRINTER_DEFAULTS pd = new PRINTER_DEFAULTS();
         pd.DesiredAccess = PRINTER_ALL_ACCESS;
@@ -234,13 +269,18 @@ public static class CpnlDevMode {
         if (!OpenPrinter(nom, out h, ref pd)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
         return h;
     }
+    // Copia el DEVMODE estàndard i l'extensió privada completa des del punter natiu.
+    // Paràmetres: punter DEVMODE. Retorna: bytes gestionats o null. Efectes laterals: llegeix memòria nativa.
     static byte[] CopiarDevMode(IntPtr p) {
         if (p == IntPtr.Zero) return null;
+        // DEVMODEW estàndard ocupa dmSize bytes; dmDriverExtra indica l'extensió privada del fabricant.
         int mida = Marshal.ReadInt16(p, 68) + Marshal.ReadInt16(p, 70);   // dmSize + dmDriverExtra
         byte[] b = new byte[mida];
         Marshal.Copy(p, b, 0, mida);
         return b;
     }
+    // Llegeix les preferències per defecte amb PRINTER_INFO_8 i, si cal, busca-les a PRINTER_INFO_2.
+    // Paràmetres: nom de la cua. Retorna: DEVMODE o null. Efectes laterals: obre/tanca la cua i reserva memòria temporal.
     public static byte[] Llegir(string nom) {
         IntPtr h = Obrir(nom);
         try {
@@ -259,6 +299,8 @@ public static class CpnlDevMode {
             return null;
         } finally { ClosePrinter(h); }
     }
+    // Escriu les preferències per defecte de la cua a partir del DEVMODE rebut.
+    // Paràmetres: nom de la cua i bytes del DEVMODE. Retorna: res. Efectes laterals: modifica la configuració de la cua.
     public static void Escriure(string nom, byte[] dm) {
         IntPtr h = Obrir(nom);
         IntPtr pDev = Marshal.AllocHGlobal(dm.Length);
@@ -266,12 +308,25 @@ public static class CpnlDevMode {
         try {
             Marshal.Copy(dm, 0, pDev, dm.Length);
             Marshal.WriteIntPtr(info, pDev);
+            // PRINTER_INFO_8 actualitza les preferències per defecte de la cua, no les d'un document.
             if (!SetPrinter(h, 8, info, 0)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
         } finally { Marshal.FreeHGlobal(info); Marshal.FreeHGlobal(pDev); ClosePrinter(h); }
     }
 }
 '@
 
+<#
+.SYNOPSIS
+Comprova si el DEVMODE pertany al format Sharp esperat.
+.PARAMETER Dm
+Bytes del DEVMODE de la impressora.
+.PARAMETER R
+Metadades de retenció definides per a la marca.
+.OUTPUTS
+System.Boolean. Cert només si mida d'extensió i signatura coincideixen.
+.NOTES
+Efectes laterals: cap; la validació evita escriure offsets en una estructura desconeguda.
+#>
 function Es-FormatConegut([byte[]]$Dm, $R) {
     if (-not $Dm -or $Dm.Length -le $R.offsetMode) { return $false }
     if ([BitConverter]::ToUInt16($Dm, 70) -ne [int]$R.dmDriverExtra) { return $false }
@@ -279,6 +334,18 @@ function Es-FormatConegut([byte[]]$Dm, $R) {
     return ($sig -eq $R.signatura)
 }
 
+<#
+.SYNOPSIS
+Activa els bits de retenció al DEVMODE ja validat.
+.PARAMETER Dm
+Bytes del DEVMODE que es modificaran in situ.
+.PARAMETER R
+Offsets i valors esperats del controlador.
+.OUTPUTS
+Cap.
+.NOTES
+Efectes laterals: modifica el byte array rebut; no desa res al sistema.
+#>
 function Marcar-Retencio([byte[]]$Dm, $R) {
     $Dm[[int]$R.offsetFlags] = [byte]($Dm[[int]$R.offsetFlags] -bor [int]$R.mascaraFlags)
     $Dm[[int]$R.offsetMode] = [byte][int]$R.valorMode
@@ -286,11 +353,31 @@ function Marcar-Retencio([byte[]]$Dm, $R) {
 
 # ----------------------------------------------------------- dades GLPI ------
 
+<#
+.SYNOPSIS
+Normalitza espais en blanc i valors nuls de text extern.
+.PARAMETER Text
+Text d'origen.
+.OUTPUTS
+System.String. Text retallat i amb espais consecutius reduïts.
+.NOTES
+Efectes laterals: cap.
+#>
 function Netejar([string]$Text) {
     if ($null -eq $Text) { return '' }
     return ($Text -replace '[\u00A0\s]+', ' ').Trim()
 }
 
+<#
+.SYNOPSIS
+Determina la marca aplicant els patrons de la configuració.
+.PARAMETER Text
+Fabricant, model i nom que es volen classificar.
+.OUTPUTS
+System.String. Clau de marca o cadena buida si no hi ha coincidència.
+.NOTES
+Efectes laterals: cap.
+#>
 function Detectar-Marca([string]$Text) {
     foreach ($m in $Config.marques) {
         foreach ($patro in $m.detectar) { if ($Text -match $patro) { return $m.clau } }
@@ -298,12 +385,34 @@ function Detectar-Marca([string]$Text) {
     return ''
 }
 
+<#
+.SYNOPSIS
+Valida que un text tingui forma d'adreça IPv4 i octets dins del rang.
+.PARAMETER Ip
+Adreça que s'ha de validar.
+.OUTPUTS
+System.Boolean.
+.NOTES
+Efectes laterals: cap; no comprova connectivitat ni que l'adreça estigui assignada.
+#>
 function Es-IpValida([string]$Ip) {
     if ($Ip -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { return $false }
     foreach ($o in $Ip.Split('.')) { if ([int]$o -gt 255) { return $false } }
     return $true
 }
 
+<#
+.SYNOPSIS
+Fa una petició GET a GLPI i converteix les respostes HTTP en errors contextuals.
+.PARAMETER Uri
+URL completa del recurs.
+.PARAMETER Headers
+Capçaleres d'autenticació i contingut.
+.OUTPUTS
+Microsoft.PowerShell.Commands.BasicHtmlWebResponseObject. Resposta HTTP.
+.NOTES
+Efectes laterals: comunica amb GLPI; no registra ni retorna tokens deliberadament.
+#>
 function Invoke-GlpiGet([string]$Uri, [hashtable]$Headers) {
     try {
         return Invoke-WebRequest -Uri $Uri -Method Get -Headers $Headers -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop
@@ -324,6 +433,18 @@ function Invoke-GlpiGet([string]$Uri, [hashtable]$Headers) {
     }
 }
 
+<#
+.SYNOPSIS
+Obté el primer valor d'una llista de propietats d'un objecte GLPI, sense distingir majúscules.
+.PARAMETER Object
+Objecte descodificat de la resposta JSON.
+.PARAMETER Names
+Noms de propietat acceptats, en ordre de preferència.
+.OUTPUTS
+System.Object. Valor trobat o null.
+.NOTES
+Efectes laterals: cap.
+#>
 function Get-GlpiPropertyValue($Object, [string[]]$Names) {
     if ($null -eq $Object) { return $null }
     foreach ($wanted in $Names) {
@@ -336,6 +457,16 @@ function Get-GlpiPropertyValue($Object, [string[]]$Names) {
     return $null
 }
 
+<#
+.SYNOPSIS
+Converteix valors escalares, llistes i desplegables GLPI a text visible.
+.PARAMETER Value
+Valor retornat per l'API.
+.OUTPUTS
+System.String. Valor de presentació o cadena buida.
+.NOTES
+Efectes laterals: cap.
+#>
 function Get-GlpiDisplayValue($Value) {
     if ($null -eq $Value) { return '' }
     if ($Value -is [string] -or $Value -is [System.ValueType]) { return ([string]$Value).Trim() }
@@ -349,6 +480,18 @@ function Get-GlpiDisplayValue($Value) {
     return ''
 }
 
+<#
+.SYNOPSIS
+Busca recursivament una IPv4 vàlida dins d'un valor de xarxa de GLPI.
+.PARAMETER Value
+Valor escalar o estructura JSON on pot aparèixer l'adreça.
+.PARAMETER Depth
+Profunditat recursiva actual; es limita per evitar recórrer estructures cícliques o anòmales.
+.OUTPUTS
+System.String. Primera IPv4 vàlida o cadena buida.
+.NOTES
+Efectes laterals: cap.
+#>
 function Get-IPv4FromNetworkValue($Value, [int]$Depth = 0) {
     if ($null -eq $Value -or $Depth -gt 8) { return '' }
     if ($Value -is [string]) {
@@ -378,6 +521,16 @@ function Get-IPv4FromNetworkValue($Value, [int]$Depth = 0) {
     return ''
 }
 
+<#
+.SYNOPSIS
+Extreu la primera adreça IPv4 de les propietats de xarxa d'una impressora GLPI.
+.PARAMETER Printer
+Objecte d'impressora descodificat de JSON.
+.OUTPUTS
+System.String. Adreça IPv4 vàlida o cadena buida.
+.NOTES
+Efectes laterals: cap.
+#>
 function Get-GlpiPrinterIP($Printer) {
     foreach ($property in $Printer.PSObject.Properties) {
         if ($property.Name -match '(?i)^(ip|ipaddress|ip_address|network_ip|xarxa)$') {
@@ -394,18 +547,41 @@ function Get-GlpiPrinterIP($Printer) {
     return ''
 }
 
+<#
+.SYNOPSIS
+Retalla el prefix institucional conegut d'una ubicació.
+.PARAMETER Ubicacio
+Nom complet d'ubicació de GLPI.
+.OUTPUTS
+System.String. Nom normalitzat per comparar i mostrar.
+.NOTES
+Efectes laterals: cap.
+#>
 function Normalitzar-Ubicacio([string]$Ubicacio) {
     $ubicacioCurta = Netejar $Ubicacio
     $ubicacioCurta = $ubicacioCurta -replace '(?i)^CONSORCI PER (LA )?NORMALITZACI[OÓ] LING[UÜ][IÍ]STICA\s*[-–]\s*', ''
     return (Netejar $ubicacioCurta)
 }
 
+<#
+.SYNOPSIS
+Llegeix tots els registres d'impressores de GLPI amb rangs consecutius.
+.PARAMETER Headers
+Capçaleres d'una sessió GLPI autenticada.
+.OUTPUTS
+System.Collections.ArrayList. Tots els objectes d'impressora retornats.
+.NOTES
+Efectes laterals: fa peticions GET. Valida Content-Range, el total i la mida de cada pàgina perquè
+canvis concurrentment al catàleg no provoquin una llista parcial aparentment vàlida.
+#>
 function Get-GlpiPrinters([hashtable]$Headers) {
     $start = 0
     $total = $null
     $result = New-Object System.Collections.ArrayList
     while ($null -eq $total -or $start -lt $total) {
         $end = $start + $GlpiPageSize - 1
+        # L'API no retorna necessàriament el catàleg sencer: Content-Range és la font del total i del
+        # següent offset, per això no es dedueix el final només de la quantitat d'elements de la pàgina.
         $uri = '{0}/Printer/?expand_dropdowns=true&with_networkports=true&range={1}-{2}' -f $GlpiBaseUrl.TrimEnd('/'), $start, $end
         $response = Invoke-GlpiGet -Uri $uri -Headers $Headers
         $rangeHeader = [string]$response.Headers['Content-Range']
@@ -442,6 +618,15 @@ function Get-GlpiPrinters([hashtable]$Headers) {
     return , $result
 }
 
+<#
+.SYNOPSIS
+Autentica a GLPI, consulta les dades de l'usuari i transforma impressores en files instal·lables.
+.OUTPUTS
+System.Collections.ArrayList. Impressores normalitzades amb ubicació, marca, IP i nom local.
+.NOTES
+Efectes laterals: inicia i tanca una sessió API, llegeix User i Printer i registra incidències.
+El comentari de User és la font del codi Sharp; la ubicació de User s'utilitza per recomanar impressores.
+#>
 function Carregar-Impressores {
     $script:CodiGlpi = ''
     $script:UbicacioGlpi = ''
@@ -476,11 +661,15 @@ function Carregar-Impressores {
             throw "No s'ha pogut autenticar amb GLPI. Comprova el user_token, l'App-Token i els permisos de l'usuari sistemes.api. $($_.Exception.Message)"
         }
 
+        # Després d'initSession, GLPI exigeix el Session-Token a les consultes; killSession el rep
+        # també al bloc finally perquè la sessió temporal no quedi oberta si una lectura falla.
         $headers['Session-Token'] = $tokenSessio
         try {
             $login = $Usuari.Split('\')[-1]
             if ([string]::IsNullOrWhiteSpace($login)) { throw "No s'ha pogut determinar el nom d'usuari per consultar GLPI." }
             $loginCodificat = [System.Uri]::EscapeDataString($login)
+            # La ubicació i el comentari són dades de l'usuari connectat, no de l'administrador elevat;
+            # per això es cerca el login de l'Explorer recuperat abans de consultar les impressores.
             $uriUsuari = '{0}/User/?searchText[name]={1}' -f $GlpiBaseUrl.TrimEnd('/'), $loginCodificat
             while ($true) {
                 $response = Invoke-GlpiGet -Uri $uriUsuari -Headers $headers
@@ -612,11 +801,29 @@ function Carregar-Impressores {
 }
 
 # --------------------------------------------------------- estat de l'equip --
+<#
+.SYNOPSIS
+Comprova si el nom correspon a una impressora protegida del sistema.
+.PARAMETER Nom
+Nom local de la impressora.
+.OUTPUTS
+System.Boolean.
+.NOTES
+Efectes laterals: cap; els patrons es llegeixen de impressoresDeSistema.
+#>
 function Es-DeSistema([string]$Nom) {
     foreach ($p in $Config.impressoresDeSistema) { if ($Nom -like $p) { return $true } }
     return $false
 }
 
+<#
+.SYNOPSIS
+Construeix una llista de les impressores i ports actuals de Windows.
+.OUTPUTS
+System.Collections.ArrayList. Impressores locals amb port, IP i possible model GLPI.
+.NOTES
+Paràmetres: cap. Efectes laterals: consulta PrintManagement; no modifica la cua d'impressió.
+#>
 function Obtenir-Installades {
     $ports = @{}
     foreach ($p in @(Get-PrinterPort -ErrorAction SilentlyContinue)) { $ports[$p.Name] = [string]$p.PrinterHostAddress }
@@ -650,6 +857,18 @@ function Obtenir-Installades {
 }
 
 # ------------------------------------------------------------ controladors --
+<#
+.SYNOPSIS
+Cerca un controlador ja registrat a Windows per marca i patrons de nom.
+.PARAMETER Marca
+Configuració de marca amb patrons per defecte.
+.PARAMETER Patrons
+Patrons alternatius; si s'ometen, s'usen els de la marca.
+.OUTPUTS
+System.String. Nom del primer controlador coincident o null.
+.NOTES
+Efectes laterals: consulta PrintManagement i limita els resultats a l'arquitectura nativa quan es coneix.
+#>
 function Trobar-ControladorInstallat($Marca, $Patrons = $null) {
     if (-not $Patrons) { $Patrons = @($Marca.controladors) }
     $drivers = @(Get-PrinterDriver -ErrorAction SilentlyContinue)
@@ -661,6 +880,16 @@ function Trobar-ControladorInstallat($Marca, $Patrons = $null) {
     return $null
 }
 
+<#
+.SYNOPSIS
+Llegeix un INF i resol els noms de controlador declarats a les seccions Models/Strings.
+.PARAMETER Ruta
+Camí del fitxer INF.
+.OUTPUTS
+System.Collections.Hashtable. Text original i noms de controlador únics.
+.NOTES
+Efectes laterals: llegeix el fitxer; PowerShell detecta BOM per interpretar INF habitualment UTF-16.
+#>
 function Llegir-NomsInf([string]$Ruta) {
     # Get-Content detecta el BOM (molts INF són UTF-16).
     $text = Get-Content -LiteralPath $Ruta -Raw -ErrorAction Stop
@@ -690,6 +919,18 @@ function Llegir-NomsInf([string]$Ruta) {
     return @{ Text = $text; Noms = @($noms | Select-Object -Unique) }
 }
 
+<#
+.SYNOPSIS
+Busca recursivament el millor INF compatible amb els patrons de controlador.
+.PARAMETER Marca
+Configuració de la marca i carpeta corresponent.
+.PARAMETER Patrons
+Patrons de noms a cercar; per defecte s'usen els genèrics de la marca.
+.OUTPUTS
+System.Collections.Hashtable. Camí INF, nom coincident i prioritat; null si no n'hi ha.
+.NOTES
+Efectes laterals: llegeix fitxers INF i registra els que no es poden processar.
+#>
 function Buscar-Paquet($Marca, $Patrons = $null) {
     if (-not $Patrons) { $Patrons = @($Marca.controladors) }
     $carpeta = Join-Path $Controladors $Marca.clau
@@ -711,6 +952,16 @@ function Buscar-Paquet($Marca, $Patrons = $null) {
 
 $script:CachePaquets = @{}
 
+<#
+.SYNOPSIS
+Calcula l'estat dels controladors instal·lats o dels paquets disponibles.
+.PARAMETER Refresca
+Si és cert, invalida la memòria cau de paquets abans de cercar.
+.OUTPUTS
+System.Collections.ArrayList. Estat resumit per a cada marca configurada.
+.NOTES
+Efectes laterals: consulta Windows i el disc; actualitza la memòria cau de paquets.
+#>
 function Estat-Controladors([bool]$Refresca) {
     if ($Refresca) { $script:CachePaquets = @{} }
     $res = New-Object System.Collections.ArrayList
@@ -741,6 +992,18 @@ function Estat-Controladors([bool]$Refresca) {
     return , $res
 }
 
+<#
+.SYNOPSIS
+Assegura que hi hagi un controlador de model o genèric disponible i instal·lat.
+.PARAMETER Marca
+Configuració de la marca que cal instal·lar.
+.PARAMETER PatroModel
+Nom/patró de controlador específic del model, si n'hi ha.
+.OUTPUTS
+System.String. Nom del controlador llest per associar a la impressora.
+.NOTES
+Efectes laterals: pot registrar el controlador al magatzem amb pnputil i PrintManagement.
+#>
 function Assegurar-Controlador($Marca, [string]$PatroModel) {
     # Ordre: controlador del model (a l'equip, al paquet) i després el genèric (a l'equip, al paquet).
     $paquet = $null
@@ -769,6 +1032,8 @@ function Assegurar-Controlador($Marca, [string]$PatroModel) {
     }
     Escriure-Registre ("Instal·lant controlador '{0}' des de {1}" -f $paquet.Nom, $paquet.Inf)
 
+    # pnputil registra el paquet signat al Driver Store; PrintManagement crea després el controlador
+    # d'impressora amb el nom resolt de l'INF per poder-lo associar a la cua.
     $sortida = & "$env:SystemRoot\System32\pnputil.exe" /add-driver "$($paquet.Inf)" /install 2>&1 | Out-String
     $codi = $LASTEXITCODE
     if (@(0, 259, 3010) -notcontains $codi) { throw ("pnputil ha fallat (codi {0}): {1}" -f $codi, $sortida.Trim()) }
@@ -780,6 +1045,18 @@ function Assegurar-Controlador($Marca, [string]$PatroModel) {
     return $paquet.Nom
 }
 
+<#
+.SYNOPSIS
+Construeix el nom de controlador propi d'un model a partir de la fila GLPI.
+.PARAMETER Fila
+Dades normalitzades de la impressora.
+.PARAMETER Marca
+Configuració de marca amb patró i plantilla de controlador.
+.OUTPUTS
+System.String. Nom del controlador o cadena buida si no es pot derivar.
+.NOTES
+Efectes laterals: cap.
+#>
 function Patro-Model($Fila, $Marca) {
     # Marques amb un paquet per família (Sharp BP): nom exacte del controlador del model.
     if (-not ($Marca -and $Marca.patroModel -and $Marca.controladorPerModel)) { return '' }
@@ -788,16 +1065,42 @@ function Patro-Model($Fila, $Marca) {
     return $Marca.controladorPerModel.Replace('{model}', $trobat.Value.ToUpper())
 }
 
+<#
+.SYNOPSIS
+Recupera la configuració de marca associada a una fila GLPI.
+.PARAMETER Fila
+Dades normalitzades de la impressora.
+.OUTPUTS
+System.Management.Automation.PSCustomObject. Configuració de marca o null.
+.NOTES
+Efectes laterals: cap.
+#>
 function Marca-DeFila($Fila) {
     return ($Config.marques | Where-Object { $_.clau -eq $Fila.marca } | Select-Object -First 1)
 }
 
 # ------------------------------------------------- retenció i codi (Sharp) --
+<#
+.SYNOPSIS
+Retorna la col·lecció del registre que permet accedir al hive de l'usuari objectiu.
+.OUTPUTS
+Microsoft.Win32.RegistryKey. Arrel HKEY_USERS.
+.NOTES
+Paràmetres: cap. Efectes laterals: valida que s'hagi determinat el SID de l'usuari interactiu.
+#>
 function Clau-Usuari {
     if (-not $UsuariSid) { throw "No sé quin és l'usuari (falta el SID)." }
     return [Microsoft.Win32.Registry]::Users
 }
 
+<#
+.SYNOPSIS
+Llegeix el codi Sharp desat al perfil de l'usuari interactiu.
+.OUTPUTS
+System.String. Codi desat o cadena buida si no és disponible.
+.NOTES
+Paràmetres: cap. Efectes laterals: obre el registre de l'usuari en mode lectura; no modifica dades.
+#>
 function Llegir-CodiDesat {
     try {
         $k = (Clau-Usuari).OpenSubKey("$UsuariSid\Software\CPNLImpressores")
@@ -806,11 +1109,38 @@ function Llegir-CodiDesat {
     return ''
 }
 
+<#
+.SYNOPSIS
+Desa el codi Sharp al perfil de l'usuari interactiu.
+.PARAMETER Codi
+Codi d'usuari introduït o obtingut de GLPI.
+.OUTPUTS
+Cap.
+.NOTES
+Efectes laterals: escriu un valor String a HKU\<SID>\Software\CPNLImpressores.
+#>
 function Desar-Codi([string]$Codi) {
+    # L'aplicació s'executa elevada, però el codi és una preferència de la persona connectada:
+    # HKCU apuntaria al compte administrador i per això s'adreça el hive HKU amb el SID de l'Explorer.
     $k = (Clau-Usuari).CreateSubKey("$UsuariSid\Software\CPNLImpressores")
     try { $k.SetValue('CodiSharp', $Codi, [Microsoft.Win32.RegistryValueKind]::String) } finally { $k.Close() }
 }
 
+<#
+.SYNOPSIS
+Aplica les preferències de retenció i el codi d'usuari a una impressora Sharp.
+.PARAMETER NomImpressora
+Nom local exacte de la impressora.
+.PARAMETER Marca
+Configuració de marca que conté metadades DEVMODE de retenció.
+.PARAMETER Codi
+Codi que Sharp utilitzarà com a nom d'usuari, si no és buit.
+.OUTPUTS
+System.String. Resum de canvis efectuats o avisos.
+.NOTES
+Efectes laterals: modifica les preferències DEVMODE compatibles i escriu valors al hive de l'usuari.
+Els offsets de l'extensió són específics del controlador i es protegeixen amb comprovació de mida/signatura.
+#>
 function Configurar-Sharp([string]$NomImpressora, $Marca, [string]$Codi) {
     # Retorna un text curt amb el que s'ha fet (o els avisos).
     $R = $Marca.retencio
@@ -850,7 +1180,8 @@ function Configurar-Sharp([string]$NomImpressora, $Marca, [string]$Codi) {
         }
     }
 
-    # 3) Codi de l'usuari (Sharp el llegeix de HKCU\Software\SHARP\<impressora>\printer_ui\job_control).
+    # 3) Sharp consulta aquest valor al perfil del propietari de la sessió; HKU\<SID> evita escriure
+    # al perfil de l'administrador que ha acceptat UAC en lloc del perfil de la persona que imprimirà.
     if ($Codi) {
         $k = (Clau-Usuari).CreateSubKey("$UsuariSid\Software\SHARP\$NomImpressora\printer_ui\job_control")
         try {
@@ -863,6 +1194,16 @@ function Configurar-Sharp([string]$NomImpressora, $Marca, [string]$Codi) {
     return ($fet -join ', ')
 }
 
+<#
+.SYNOPSIS
+Aplica un codi a totes les cues instal·lades que fan servir controladors Sharp.
+.PARAMETER Codi
+Codi d'usuari que s'ha de propagar.
+.OUTPUTS
+System.Int32. Nombre d'impressores configurades.
+.NOTES
+Efectes laterals: modifica el registre i preferències de les cues Sharp locals.
+#>
 function Configurar-TotesSharp([string]$Codi) {
     $n = 0
     foreach ($pr in @(Get-Printer -ErrorAction SilentlyContinue)) {
@@ -875,6 +1216,18 @@ function Configurar-TotesSharp([string]$Codi) {
 }
 
 # ---------------------------------------------------------------- accions --
+<#
+.SYNOPSIS
+Instal·la una impressora GLPI com a cua Standard TCP/IP local.
+.PARAMETER Id
+Identificador intern de la fila GLPI.
+.PARAMETER ClauMarca
+Clau de marca seleccionada o detectada.
+.OUTPUTS
+System.String. Resultat de la instal·lació o avís que ja existia.
+.NOTES
+Efectes laterals: pot instal·lar un controlador, crear port/cua i configurar Sharp.
+#>
 function Installar-Impressora([string]$Id, [string]$ClauMarca) {
     $fila = $script:PerId[$Id]
     if (-not $fila) { throw "Aquesta impressora no és a la llista." }
@@ -909,6 +1262,16 @@ function Installar-Impressora([string]$Id, [string]$ClauMarca) {
     return ("Instal·lada amb {0}{1}." -f $controlador, $extra)
 }
 
+<#
+.SYNOPSIS
+Canvia el controlador d'una cua al controlador corresponent al model de GLPI.
+.PARAMETER Nom
+Nom local exacte de la impressora.
+.OUTPUTS
+System.String. Nom del controlador aplicat.
+.NOTES
+Efectes laterals: pot instal·lar el controlador, canvia la cua i reaplica les preferències Sharp.
+#>
 function Corregir-Controlador([string]$Nom) {
     $pr = @(Get-Printer -ErrorAction SilentlyContinue) | Where-Object { $_.Name -eq $Nom } | Select-Object -First 1
     if (-not $pr) { throw "Aquesta impressora ja no existeix." }
@@ -926,6 +1289,16 @@ function Corregir-Controlador([string]$Nom) {
     return ("Ara fa servir {0}." -f $controlador)
 }
 
+<#
+.SYNOPSIS
+Elimina una impressora local i el port TCP/IP si ja no està en ús.
+.PARAMETER Nom
+Nom local exacte de la impressora.
+.OUTPUTS
+System.String. Confirmació de l'eliminació.
+.NOTES
+Efectes laterals: elimina la cua i, si escau, el port; conserva el controlador instal·lat.
+#>
 function Esborrar-Impressora([string]$Nom) {
     $pr = @(Get-Printer -ErrorAction SilentlyContinue) | Where-Object { $_.Name -eq $Nom } | Select-Object -First 1
     if (-not $pr) { throw "Aquesta impressora ja no existeix." }
@@ -1394,6 +1767,16 @@ $Colors = @{
     risk   = @('#FFF4CE', '#8A5D00'); none = @('#F0F0F0', '#555555')
 }
 
+<#
+.SYNOPSIS
+Normalitza text de cerca traient accents i punts volats i convertint-lo a minúscules.
+.PARAMETER Text
+Text introduït o dades que es volen indexar.
+.OUTPUTS
+System.String. Text comparable sense diacrítics.
+.NOTES
+Efectes laterals: cap.
+#>
 function Normalitzar-Text([string]$Text) {
     if (-not $Text) { return '' }
     $d = $Text.Normalize([Text.NormalizationForm]::FormD)
@@ -1404,6 +1787,16 @@ function Normalitzar-Text([string]$Text) {
     return $sb.ToString().ToLowerInvariant()
 }
 
+<#
+.SYNOPSIS
+Divideix la consulta en termes i expandeix els sinònims configurats.
+.PARAMETER Text
+Text de cerca introduït.
+.OUTPUTS
+System.String[]. Termes normalitzats que han de coincidir tots.
+.NOTES
+Efectes laterals: cap.
+#>
 function Termes-Cerca([string]$Text) {
     $q = ' ' + (Normalitzar-Text $Text) + ' '
     if ($Config.sinonims) {
@@ -1414,14 +1807,44 @@ function Termes-Cerca([string]$Text) {
     return @($q.Split(' ', [StringSplitOptions]::RemoveEmptyEntries))
 }
 
+<#
+.SYNOPSIS
+Retorna el nom de presentació d'una clau de marca.
+.PARAMETER Clau
+Clau tècnica de marca.
+.OUTPUTS
+System.String. Nom llegible o la mateixa clau si no existeix.
+.NOTES
+Efectes laterals: cap.
+#>
 function Nom-Marca([string]$Clau) {
     $m = $Config.marques | Where-Object { $_.clau -eq $Clau } | Select-Object -First 1
     if ($m) { return $m.nom }
     return $Clau
 }
 
+<#
+.SYNOPSIS
+Tria la marca seleccionada manualment o la que s'ha detectat a GLPI.
+.PARAMETER F
+Fila observable de la graella d'impressores.
+.OUTPUTS
+System.String. Clau de marca efectiva o cadena buida.
+.NOTES
+Efectes laterals: cap.
+#>
 function Marca-Efectiva($F) { if ($F.MarcaTriada) { return $F.MarcaTriada } return $F.Dades.marca }
 
+<#
+.SYNOPSIS
+Actualitza l'estat visual i la seleccionabilitat d'una fila d'impressora.
+.PARAMETER F
+Fila observable que es reflecteix a la graella.
+.OUTPUTS
+Cap.
+.NOTES
+Efectes laterals: modifica les propietats de presentació de la fila.
+#>
 function Actualitzar-Fila($F) {
     $d = $F.Dades
     $F.Installada = [bool]($d.ip -and $script:IpsInst.ContainsKey($d.ip))
@@ -1452,6 +1875,14 @@ function Actualitzar-Fila($F) {
     else { $F.Fons = 'White' }
 }
 
+<#
+.SYNOPSIS
+Crea les files de la vista d'impressores GLPI i marca les recomanades.
+.OUTPUTS
+Cap.
+.NOTES
+Paràmetres: cap. Efectes laterals: buida i omple la col·lecció observable de files.
+#>
 function Crear-Files {
     $script:Files.Clear()
     $recomanadesSharp = @($script:Impressores | Where-Object {
@@ -1490,6 +1921,14 @@ function Crear-Files {
     }
 }
 
+<#
+.SYNOPSIS
+Refresca la vista local d'impressores i indexa les cues pels seus ports IP.
+.OUTPUTS
+Cap.
+.NOTES
+Paràmetres: cap. Efectes laterals: consulta PrintManagement i reconstrueix col·leccions observables.
+#>
 function Recarregar-Installades {
     $llista = Obtenir-Installades
     $script:IpsInst = @{}
@@ -1534,8 +1973,28 @@ $script:VistaInst.Filter = [Predicate[object]]{
 $UI.dgImp.ItemsSource = $script:VistaImp
 $UI.dgInst.ItemsSource = $script:VistaInst
 
+<#
+.SYNOPSIS
+Cedeix breument el fil a Dispatcher perquè WPF pugui processar la interfície.
+.OUTPUTS
+Cap.
+.NOTES
+Paràmetres: cap. Efectes laterals: processa la cua de missatges de la finestra.
+#>
 function Bombejar { $Finestra.Dispatcher.Invoke([Action] {}, [System.Windows.Threading.DispatcherPriority]::Background) }
 
+<#
+.SYNOPSIS
+Mostra un avís temporal a la finestra.
+.PARAMETER Text
+Missatge que es mostrarà.
+.PARAMETER EsError
+Indica si l'avís és d'error i ha de durar més.
+.OUTPUTS
+Cap.
+.NOTES
+Efectes laterals: actualitza el toast i crea/reinicia un DispatcherTimer.
+#>
 function Avis([string]$Text, [bool]$EsError = $false) {
     $UI.txtToast.Text = $Text
     $UI.toast.Background = $(if ($EsError) { '#A4262C' } else { '#1B3A6B' })
@@ -1547,8 +2006,30 @@ function Avis([string]$Text, [bool]$EsError = $false) {
     $script:Temporitzador.Start()
 }
 
+<#
+.SYNOPSIS
+Forma un comptador amb la forma singular o plural indicada.
+.PARAMETER N
+Quantitat.
+.PARAMETER U
+Text en singular.
+.PARAMETER P
+Text en plural.
+.OUTPUTS
+System.String. Quantitat i forma gramatical corresponent.
+.NOTES
+Efectes laterals: cap.
+#>
 function Pl([int]$N, [string]$U, [string]$P) { if ($N -eq 1) { return "$N $U" } return "$N $P" }
 
+<#
+.SYNOPSIS
+Recalcula filtres, comptadors, seleccions i estats visibles de les vistes.
+.OUTPUTS
+Cap.
+.NOTES
+Paràmetres: cap. Efectes laterals: refresca CollectionView i propietats dels controls WPF.
+#>
 function Pintar {
     $script:VistaImp.Refresh()
     $script:VistaInst.Refresh()
@@ -1587,6 +2068,14 @@ function Pintar {
     $UI.txtCercaPista.Visibility = $(if ($UI.txtCerca.Text) { 'Collapsed' } else { 'Visible' })
 }
 
+<#
+.SYNOPSIS
+Construeix la llista lateral d'ubicacions, amb la ubicació de l'usuari al davant.
+.OUTPUTS
+Cap.
+.NOTES
+Paràmetres: cap. Efectes laterals: reemplaça l'origen de dades del ListBox d'ubicacions.
+#>
 function Pintar-Ubicacions {
     $grups = $script:Files | Where-Object { $_.Dades.instalable -or $UI.chkSenseIp.IsChecked } |
         Group-Object { $(if ($_.Dades.oficinaCurta) { $_.Dades.oficinaCurta } else { '(sense ubicació)' }) } | Sort-Object Name
@@ -1604,6 +2093,16 @@ function Pintar-Ubicacions {
     $UI.lbUbicacions.ItemsSource = $items
 }
 
+<#
+.SYNOPSIS
+Actualitza la vista de disponibilitat dels controladors per marca.
+.PARAMETER Refresca
+Si és cert, invalida la memòria cau abans de consultar els paquets.
+.OUTPUTS
+Cap.
+.NOTES
+Efectes laterals: consulta el sistema i disc; canvia cursor, col·lecció visual i notificacions.
+#>
 function Pintar-Controladors([bool]$Refresca) {
     $Finestra.Cursor = [System.Windows.Input.Cursors]::Wait; Bombejar
     try {
@@ -1629,6 +2128,16 @@ function Pintar-Controladors([bool]$Refresca) {
     Pintar
 }
 
+<#
+.SYNOPSIS
+Canvia entre les vistes d'afegir, instal·lades i controladors.
+.PARAMETER V
+Identificador intern de la vista de destinació.
+.OUTPUTS
+Cap.
+.NOTES
+Efectes laterals: desa/restaura el text de cerca i canvia la visibilitat de controls.
+#>
 function Canviar-Vista([string]$V) {
     $script:Cerca[$script:Vista] = $UI.txtCerca.Text
     $script:Vista = $V
@@ -1646,6 +2155,16 @@ function Canviar-Vista([string]$V) {
     Pintar
 }
 
+<#
+.SYNOPSIS
+Marca la interfície com ocupada o disponible durant una operació llarga.
+.PARAMETER Si
+Cert mentre s'executa una acció que no s'ha d'interrompre des de la UI.
+.OUTPUTS
+Cap.
+.NOTES
+Efectes laterals: canvia el cursor, barra de progrés i seleccionabilitat de files.
+#>
 function Posar-Ocupat([bool]$Si) {
     $script:Ocupat = $Si
     $Finestra.Cursor = $(if ($Si) { [System.Windows.Input.Cursors]::Wait } else { $null })
@@ -1655,10 +2174,34 @@ function Posar-Ocupat([bool]$Si) {
 }
 
 # --------------------------------------------------------------- diàlegs -----
+<#
+.SYNOPSIS
+Demana confirmació modal abans d'una acció.
+.PARAMETER Text
+Pregunta i detalls que es mostraran.
+.PARAMETER Titol
+Títol de la finestra.
+.OUTPUTS
+System.Boolean. Cert si s'ha confirmat.
+.NOTES
+Efectes laterals: mostra un diàleg WPF modal.
+#>
 function Confirmar([string]$Text, [string]$Titol) {
     return ([System.Windows.MessageBox]::Show($Finestra, $Text, $Titol, 'YesNo', 'Question') -eq 'Yes')
 }
 
+<#
+.SYNOPSIS
+Demana un codi Sharp i el valida abans de retornar-lo.
+.PARAMETER Titol
+Títol del diàleg.
+.PARAMETER Text
+Explicació contextual.
+.OUTPUTS
+System.String. Codi vàlid, cadena buida si s'ha confirmat buit o null si es cancel·la.
+.NOTES
+Efectes laterals: mostra una finestra modal; carrega el codi ja desat com a valor inicial.
+#>
 function Demanar-Codi([string]$Titol, [string]$Text) {
     [xml]$x = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -1700,6 +2243,14 @@ function Demanar-Codi([string]$Titol, [string]$Text) {
 }
 
 # --------------------------------------------------------------- accions -----
+<#
+.SYNOPSIS
+Valida la selecció, demana el codi Sharp si cal i instal·la les cues seleccionades.
+.OUTPUTS
+Cap.
+.NOTES
+Paràmetres: cap. Efectes laterals: pot modificar controladors, ports, cues i registre; mostra resultats a la interfície.
+#>
 function Accio-Installar {
     $sel = @($script:Files | Where-Object { $_.Sel -and $_.Seleccionable })
     if (-not $sel.Count) { return }
@@ -1738,6 +2289,16 @@ function Accio-Installar {
     if ($err -and $script:EstatCtrl) { Pintar-Controladors $true }
 }
 
+<#
+.SYNOPSIS
+Confirma i elimina les cues locals seleccionades, informant dels errors per fila.
+.PARAMETER Llista
+Files d'impressores seleccionades.
+.OUTPUTS
+Cap.
+.NOTES
+Efectes laterals: elimina cues/ports no utilitzats, actualitza les vistes i registra resultats.
+#>
 function Accio-Esborrar([object[]]$Llista) {
     if (-not $Llista.Count) { return }
     $noms = ($Llista | ForEach-Object { '  - ' + $_.Nom }) -join "`n"
@@ -1765,6 +2326,16 @@ function Accio-Esborrar([object[]]$Llista) {
     else { Avis ((Pl $ok 'impressora esborrada' 'impressores esborrades') + '.') }
 }
 
+<#
+.SYNOPSIS
+Confirma i aplica el controlador de model que GLPI indica per a una cua.
+.PARAMETER P
+Fila seleccionada de la vista local.
+.OUTPUTS
+Cap.
+.NOTES
+Efectes laterals: pot instal·lar o canviar un controlador; refresca la vista i el registre.
+#>
 function Accio-Corregir($P) {
     if (-not (Confirmar ("Canviar el controlador de ""{0}""?`n`nAra: {1}`nSegons el model de GLPI: {2}`n`nLa impressora es manté (nom i port); només canvia el controlador." -f $P.Nom, $P.Controlador, $P.Esperat) 'Canviar el controlador')) { return }
     Posar-Ocupat $true; Pintar; Bombejar
@@ -1775,6 +2346,14 @@ function Accio-Corregir($P) {
     Pintar
 }
 
+<#
+.SYNOPSIS
+Demana un codi Sharp, el desa i l'aplica a les cues Sharp locals.
+.OUTPUTS
+Cap.
+.NOTES
+Paràmetres: cap. Efectes laterals: escriu al registre de l'usuari i a les preferències de les cues Sharp.
+#>
 function Accio-Codi {
     $codi = Demanar-Codi 'Codi de les Sharp' "Es desarà el codi i s'aplicarà a totes les Sharp instal·lades en aquest equip."
     if ($null -eq $codi) { return }
