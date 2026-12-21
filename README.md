@@ -198,6 +198,9 @@ Des d'una consola Windows PowerShell 5.1 situada a la carpeta del projecte:
 powershell.exe -NoProfile -STA -File .\ImpressoresCPNL.ps1
 ```
 
+Desa `ImpressoresCPNL.ps1` com a UTF-8 amb BOM. Windows PowerShell 5.1 pot llegir caràcters accentuats de
+fitxers UTF-8 sense BOM com si fossin text ANSI i mostrar-los incorrectament.
+
 Si cal, UAC demanarà elevació. La sessió WPF es manté interactiva. A la finestra:
 
 1. A **Afegir impressores**, filtra la llista i selecciona les cues desitjades.
