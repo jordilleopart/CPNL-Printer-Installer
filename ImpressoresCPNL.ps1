@@ -394,6 +394,12 @@ function Get-GlpiPrinterIP($Printer) {
     return ''
 }
 
+function Normalitzar-Ubicacio([string]$Ubicacio) {
+    $ubicacioCurta = Netejar $Ubicacio
+    $ubicacioCurta = $ubicacioCurta -replace '(?i)^CONSORCI PER (LA )?NORMALITZACI[OÓ] LING[UÜ][IÍ]STICA\s*[-–]\s*', ''
+    return (Netejar $ubicacioCurta)
+}
+
 function Get-GlpiPrinters([hashtable]$Headers) {
     $start = 0
     $total = $null
@@ -438,6 +444,7 @@ function Get-GlpiPrinters([hashtable]$Headers) {
 
 function Carregar-Impressores {
     $script:CodiGlpi = ''
+    $script:UbicacioGlpi = ''
     $script:UsuariGlpiTrobat = $false
     $script:ConsultaUsuariGlpiFallida = $false
     if ([string]::IsNullOrWhiteSpace($GlpiBaseUrl)) { throw "Configura l'URL de l'API GLPI a 'glpi.baseUrl' o a GLPI_BASE_URL." }
@@ -485,10 +492,13 @@ function Carregar-Impressores {
                     $script:UsuariGlpiTrobat = $true
                     $idUsuari = [string](Get-GlpiPropertyValue $usuariGlpi @('id'))
                     if ([string]::IsNullOrWhiteSpace($idUsuari)) { throw "GLPI no ha retornat l'ID de l'usuari '$login'." }
-                    $uriDetallUsuari = '{0}/User/{1}' -f $GlpiBaseUrl.TrimEnd('/'), [System.Uri]::EscapeDataString($idUsuari)
+                    $uriDetallUsuari = '{0}/User/{1}?expand_dropdowns=true' -f $GlpiBaseUrl.TrimEnd('/'), [System.Uri]::EscapeDataString($idUsuari)
                     $responseDetallUsuari = Invoke-GlpiGet -Uri $uriDetallUsuari -Headers $headers
                     $detallUsuari = ConvertFrom-Json -InputObject $responseDetallUsuari.Content
                     $script:CodiGlpi = ([string](Get-GlpiPropertyValue $detallUsuari @('comment'))).Trim()
+                    $ubicacioUsuari = Get-GlpiDisplayValue (Get-GlpiPropertyValue $detallUsuari @('locations_id', 'location', 'Ubicació', 'ubicacio'))
+                    $script:UbicacioGlpi = Normalitzar-Ubicacio $ubicacioUsuari
+                    if ($script:UbicacioGlpi -eq '0') { $script:UbicacioGlpi = '' }
                     break
                 }
 
@@ -504,7 +514,7 @@ function Carregar-Impressores {
         }
         catch {
             $script:ConsultaUsuariGlpiFallida = $true
-            Escriure-Registre ("AVÍS: no s'ha pogut consultar el codi Sharp de l'usuari a GLPI: {0}" -f $_.Exception.Message)
+            Escriure-Registre ("AVÍS: no s'han pogut consultar les dades de l'usuari a GLPI: {0}" -f $_.Exception.Message)
         }
         $printers = Get-GlpiPrinters -Headers $headers
         for ($i = 0; $i -lt $printers.Count; $i++) {
@@ -528,8 +538,7 @@ function Carregar-Impressores {
             $ipOk = Es-IpValida $ip
             if (-not $label) { $label = ('Impressora ' + $(if ($ipOk) { $ip } else { '' })).Trim() }
 
-            $locationShort = $location -replace '(?i)^CONSORCI PER (LA )?NORMALITZACI[OÓ] LING[UÜ][IÍ]STICA\s*[-–]\s*', ''
-            $locationShort = Netejar $locationShort
+            $locationShort = Normalitzar-Ubicacio $location
             $brand = Detectar-Marca ("{0} {1} {2}" -f $manufacturer, $modelOriginal, $name)
             $brandName = if ($brand) { $brand } else { $manufacturer }
             $nameParts = @($brandName, $model, $locationShort) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
@@ -589,6 +598,15 @@ function Carregar-Impressores {
     $grups = $llista | Group-Object { $_.nomImpressora } | Where-Object { $_.Count -gt 1 }
     foreach ($g in $grups) {
         foreach ($e in $g.Group) { if ($e.ip) { $e.nomImpressora = "{0} ({1})" -f $e.nomImpressora, $e.ip } }
+    }
+    if (-not $script:UbicacioGlpi) {
+        Escriure-Registre "No s'ha trobat cap ubicació per a l'usuari a GLPI; no es recomanaran impressores."
+    }
+    else {
+        $coincidencies = @($llista | Where-Object { $_.instalable -and $_.oficinaCurta -ieq $script:UbicacioGlpi }).Count
+        if ($coincidencies -eq 0) {
+            Escriure-Registre ("No hi ha impressores instal·lables a la ubicació de l'usuari '{0}'; no es recomanaran impressores." -f $script:UbicacioGlpi)
+        }
     }
     return , $llista
 }
@@ -1150,6 +1168,7 @@ function Esborrar-Impressora([string]$Nom) {
                   <DataTemplate>
                     <StackPanel>
                       <TextBlock Text="{Binding Etiqueta}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                      <TextBlock Text="★ Recomanada" Visibility="{Binding VisRecomanada}" Foreground="#8A5D00" FontSize="11" FontWeight="SemiBold"/>
                       <TextBlock Text="{Binding NomOriginal}" Visibility="{Binding VisNomOriginal}" Foreground="#616161" FontSize="11" TextTrimming="CharacterEllipsis"/>
                     </StackPanel>
                   </DataTemplate>
@@ -1323,6 +1342,7 @@ foreach ($n in $Xaml.SelectNodes('//*[@*[local-name()="Name"]]')) {
 
 # ============================================================ ESTAT I DADES ==
 $script:ErrorGlpi = ''
+$script:UbicacioGlpi = ''
 $script:Impressores = New-Object System.Collections.ArrayList
 try { $script:Impressores = Carregar-Impressores }
 catch {
@@ -1428,16 +1448,29 @@ function Actualitzar-Fila($F) {
     if ($F.Sel) { $F.Fons = '#EBF3FC' }
     elseif ($F.Estat -eq 'err') { $F.Fons = '#FDE7E9' }
     elseif ($F.Estat -eq 'ok' -or $F.Installada) { $F.Fons = '#E9F6EC' }
+    elseif ($F.Recomanada) { $F.Fons = '#FFF4CE' }
     else { $F.Fons = 'White' }
 }
 
 function Crear-Files {
     $script:Files.Clear()
-    foreach ($d in $script:Impressores) {
+    $recomanadesSharp = @($script:Impressores | Where-Object {
+        $_.instalable -and $script:UbicacioGlpi -and $_.oficinaCurta -ieq $script:UbicacioGlpi -and $_.marca -eq 'SHARP'
+    })
+    $recomanadesAltres = @($script:Impressores | Where-Object {
+        $_.instalable -and $script:UbicacioGlpi -and $_.oficinaCurta -ieq $script:UbicacioGlpi -and $_.marca -ne 'SHARP'
+    })
+    $restants = @($script:Impressores | Where-Object {
+        -not ($_.instalable -and $script:UbicacioGlpi -and $_.oficinaCurta -ieq $script:UbicacioGlpi)
+    })
+    foreach ($d in ($recomanadesSharp + $recomanadesAltres + $restants)) {
+        $recomanada = [bool]($d.instalable -and $script:UbicacioGlpi -and $d.oficinaCurta -ieq $script:UbicacioGlpi)
         $f = [pscustomobject]@{
             Id = $d.id; Dades = $d
             Grup = $d.oficinaCurta
             Etiqueta = $d.nomImpressora
+            Recomanada = $recomanada
+            VisRecomanada = $(if ($recomanada) { 'Visible' } else { 'Collapsed' })
             NomOriginal = $d.nomGlpi
             VisNomOriginal = $(if ($d.nomGlpi) { 'Visible' } else { 'Collapsed' })
             IP = $(if ($d.ip) { $d.ip } else { '—' })
@@ -1559,7 +1592,15 @@ function Pintar-Ubicacions {
         Group-Object { $(if ($_.Dades.oficinaCurta) { $_.Dades.oficinaCurta } else { '(sense ubicació)' }) } | Sort-Object Name
     $items = New-Object System.Collections.ArrayList
     [void]$items.Add([pscustomobject]@{ Nom = 'Totes'; N = ''; Valor = '' })
-    foreach ($g in $grups) { [void]$items.Add([pscustomobject]@{ Nom = $g.Name; N = $g.Count; Valor = $g.Name }) }
+    if ($script:UbicacioGlpi) {
+        $nUbicacio = 0
+        foreach ($g in $grups) { if ($g.Name -ieq $script:UbicacioGlpi) { $nUbicacio = $g.Count; break } }
+        [void]$items.Add([pscustomobject]@{ Nom = ('★ ' + $script:UbicacioGlpi); N = $nUbicacio; Valor = $script:UbicacioGlpi })
+    }
+    foreach ($g in $grups) {
+        if ($script:UbicacioGlpi -and $g.Name -ieq $script:UbicacioGlpi) { continue }
+        [void]$items.Add([pscustomobject]@{ Nom = $g.Name; N = $g.Count; Valor = $g.Name })
+    }
     $UI.lbUbicacions.ItemsSource = $items
 }
 
