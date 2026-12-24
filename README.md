@@ -5,8 +5,11 @@ administrar les cues d'impressió de l'equip Windows on s'executa.
 
 ## Què fa
 
-- Consulta GLPI i presenta les impressores agrupades per ubicació, amb cerca per ubicació, nom, model,
-  fabricant, IP, número de sèrie i comentaris.
+- Consulta GLPI i presenta les impressores agrupades per ubicació, amb cerca per ubicació, població,
+  adreça, edifici, sala, nom, model, fabricant, IP, número de sèrie i comentaris.
+- Mostra només les ubicacions amb impressores visibles, pel seu nom i en ordre jeràrquic; les
+  impressores sense IP es mostren com a no disponibles quan s'activa «Mostra les que no tenen IP».
+  Permet filtrar per població, adreça, SEU (`building`) i CPNL (`room`).
 - Identifica la ubicació de l'usuari que té oberta la sessió Windows i destaca les impressores d'aquella seu.
 - Permet filtrar per ubicació i marca, amagar les ja instal·lades i seleccionar impressores sense IP
   vàlida per inspeccionar-les (no es poden instal·lar fins que GLPI tingui una IPv4 vàlida).
@@ -25,7 +28,7 @@ eliminació afecten l'equip local.
 - Privilegis d'administrador per instal·lar controladors, ports i impressores. Si s'inicia sense elevació,
   l'script torna a obrir-se amb UAC. Si s'accepta amb un compte administrador diferent, les preferències
   personals continuen adreçant-se al SID de l'usuari de l'escriptori.
-- Accés de xarxa a GLPI i un compte/token API autoritzat per llegir usuaris i impressores.
+- Accés de xarxa a GLPI i un compte/token API autoritzat per llegir usuaris, ubicacions i impressores.
 - Paquets de controladors descomprimits a `Drivers\<MARCA>` quan no hi ha el controlador al Windows.
   Calen INF compatibles amb l'arquitectura nativa del sistema.
 
@@ -165,24 +168,28 @@ una lectura falli.
 | `/initSession` | Iniciar la sessió API. |
 | `/User/?searchText[name]=<login>` (amb `range` si cal) | Cercar el compte de l'usuari de l'escriptori. |
 | `/User/<id>?expand_dropdowns=true` | Llegir-ne `comment` i `locations_id`. |
-| `/Printer/?expand_dropdowns=true&with_networkports=true&range=<inici>-<final>` | Llegir impressores, desplegables, ports de xarxa i pàgines del catàleg. |
+| `/Location/?expand_dropdowns=false&get_hateoas=false&range=<inici>-<final>` | Llegir una sola vegada les ubicacions i els seus camps (`id`, `name`, `locations_id`, `level`, `town`, `address`, `building`, `room`, entre d'altres). |
+| `/Printer/?expand_dropdowns=true&get_hateoas=true&with_networkports=true&range=<inici>-<final>` | Llegir impressores, desplegables, ports de xarxa i pàgines del catàleg; usar l'enllaç HATEOAS `Location` per relacionar cada impressora amb l'ID d'ubicació. |
 | `/killSession` | Tancar la sessió temporal. |
 
-Per funcionar, el compte API ha de poder iniciar sessió i llegir el registre `User` corresponent i el
-catàleg `Printer`, incloses les dades relacionades que GLPI retorna en desplegar ubicació, fabricant,
-model i ports de xarxa. També cal que l'App-Token sigui admès si la instància el requereix. Els noms exactes
-dels permisos/perfils varien segons la versió i configuració de GLPI; cal confirmar-los amb l'administrador
-de la instància.
+Per funcionar, el compte API ha de poder iniciar sessió i llegir el registre `User` corresponent i els
+catàlegs `Location` i `Printer`, incloses les dades relacionades de fabricant, model i ports de xarxa.
+També cal que l'App-Token sigui admès si la instància el requereix. Els noms exactes dels permisos/perfils
+varien segons la versió i configuració de GLPI; cal confirmar-los amb l'administrador de la instància.
 
 Les dades utilitzades són:
 
 - Usuari: `name` per trobar el login, `comment` com a possible codi Sharp i `locations_id` per determinar
   la seu recomanada.
-- Impressora: `id`, `name`, ubicació (`locations_id`), fabricant (`manufacturer_id`/variants), model
-  (`printermodels_id`/variants), IP (propietats `network_ip` i altres propietats de xarxa que continguin
-  una IPv4), `serial` i comentaris (`comments`/variants).
+- Ubicació: `id`, `name`, `locations_id` (ID del pare), `level`, `town`, `address`, `building` i `room`.
+  La llista omet l'arrel `CPNL`, mostra només `name` de les ubicacions amb impressores i s'ordena per jerarquia.
+- Impressora: `id`, `name`, ubicació (ID extret de l'enllaç HATEOAS `Location`), fabricant
+  (`manufacturer_id`/variants), model (`printermodels_id`/variants), IP (propietats `network_ip` i altres
+  propietats de xarxa que continguin una IPv4), `serial` i comentaris (`comments`/variants).
 - El comentari de la impressora es mostra i es pot cercar; s'inclou al nom local de Windows. Les adreces
   sense IPv4 vàlida es poden veure però no instal·lar.
+- La cerca ignora majúscules/minúscules i accents; els filtres de població, adreça, SEU i CPNL accepten
+  fragments de text (`town`, `address`, `building` i `room`).
 - El codi del comentari de l'usuari només s'accepta si compleix `^[\w.@-]{1,32}$`. Un codi desat
   localment té prioritat sobre el de GLPI.
 

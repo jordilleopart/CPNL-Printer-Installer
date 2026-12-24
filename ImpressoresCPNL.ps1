@@ -448,6 +448,14 @@ Efectes laterals: cap.
 function Get-GlpiPropertyValue($Object, [string[]]$Names) {
     if ($null -eq $Object) { return $null }
     foreach ($wanted in $Names) {
+        if ($Object -is [System.Collections.IDictionary]) {
+            foreach ($key in $Object.Keys) {
+                if ([string]::Equals([string]$key, $wanted, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    return $Object[$key]
+                }
+            }
+            continue
+        }
         foreach ($property in $Object.PSObject.Properties) {
             if ([string]::Equals($property.Name, $wanted, [System.StringComparison]::OrdinalIgnoreCase)) {
                 return $property.Value
@@ -477,6 +485,33 @@ function Get-GlpiDisplayValue($Value) {
         $nested = Get-GlpiPropertyValue $Value @($key)
         if ($null -ne $nested) { return Get-GlpiDisplayValue $nested }
     }
+    return ''
+}
+
+<#
+.SYNOPSIS
+Obté l'ID d'una relació GLPI mitjançant HATEOAS o un camp desplegable.
+.OUTPUTS
+System.String. ID relacionat o cadena buida.
+.NOTES
+Efectes laterals: cap.
+#>
+function Get-GlpiRelatedId($Object, [string]$Relation, [string[]]$Properties) {
+    $links = Get-GlpiPropertyValue $Object @('links')
+    $pattern = '(?i)(?:^|/){0}/(\d+)(?:[/?#]|$)' -f [regex]::Escape($Relation)
+    foreach ($link in @($links)) {
+        if ([string](Get-GlpiPropertyValue $link @('rel')) -ieq $Relation) {
+            $href = [string](Get-GlpiPropertyValue $link @('href'))
+            if ($href -match $pattern) { return [string]$Matches[1] }
+        }
+    }
+
+    $value = Get-GlpiPropertyValue $Object $Properties
+    if ($null -eq $value) { return '' }
+    if ($value -is [System.ValueType]) { return [string]$value }
+    $id = Get-GlpiPropertyValue $value @('id')
+    if ($null -ne $id) { return [string]$id }
+    if ([string]$value -match '^\d+$') { return [string]$value }
     return ''
 }
 
@@ -582,7 +617,7 @@ function Get-GlpiPrinters([hashtable]$Headers) {
         $end = $start + $GlpiPageSize - 1
         # L'API no retorna necessàriament el catàleg sencer: Content-Range és la font del total i del
         # següent offset, per això no es dedueix el final només de la quantitat d'elements de la pàgina.
-        $uri = '{0}/Printer/?expand_dropdowns=true&with_networkports=true&range={1}-{2}' -f $GlpiBaseUrl.TrimEnd('/'), $start, $end
+        $uri = '{0}/Printer/?expand_dropdowns=true&get_hateoas=true&with_networkports=true&range={1}-{2}' -f $GlpiBaseUrl.TrimEnd('/'), $start, $end
         $response = Invoke-GlpiGet -Uri $uri -Headers $Headers
         $rangeHeader = [string]$response.Headers['Content-Range']
         if ($rangeHeader -notmatch '^\s*(\d+)-(\d+)/(\d+)\s*$') {
@@ -620,16 +655,117 @@ function Get-GlpiPrinters([hashtable]$Headers) {
 
 <#
 .SYNOPSIS
+Llegeix tots els registres d'ubicacions de GLPI amb rangs consecutius.
+.PARAMETER Headers
+Capçaleres d'una sessió GLPI autenticada.
+.OUTPUTS
+System.Collections.ArrayList. Objectes d'ubicació amb IDs i camps propis.
+.NOTES
+Efectes laterals: fa peticions GET i valida Content-Range i la mida de cada pàgina.
+#>
+function Get-GlpiLocations([hashtable]$Headers) {
+    $start = 0
+    $total = $null
+    $result = New-Object System.Collections.ArrayList
+    while ($null -eq $total -or $start -lt $total) {
+        $end = $start + $GlpiPageSize - 1
+        $uri = '{0}/Location/?expand_dropdowns=false&get_hateoas=false&range={1}-{2}' -f $GlpiBaseUrl.TrimEnd('/'), $start, $end
+        $response = Invoke-GlpiGet -Uri $uri -Headers $Headers
+        $rangeHeader = [string]$response.Headers['Content-Range']
+        if ($rangeHeader -notmatch '^\s*(\d+)-(\d+)/(\d+)\s*$') {
+            throw "GLPI no ha retornat un Content-Range vàlid en consultar les ubicacions: '$rangeHeader'."
+        }
+        $rangeStart = [int]$Matches[1]
+        $rangeEnd = [int]$Matches[2]
+        $pageTotal = [int]$Matches[3]
+        if ($null -eq $total) { $total = $pageTotal }
+        elseif ($pageTotal -ne $total) {
+            throw "El total d'ubicacions de GLPI ha canviat durant la paginació ($total -> $pageTotal). Torna-ho a provar."
+        }
+        if ($total -eq 0) { break }
+        if ($rangeStart -ne $start -or $rangeEnd -lt $rangeStart) {
+            throw "GLPI ha retornat un rang inesperat: '$rangeHeader' (s'esperava començar a $start)."
+        }
+
+        try {
+            $page = ConvertFrom-Json -InputObject $response.Content
+            if ($null -eq $page) { $page = @() }
+            elseif ($page -isnot [System.Array]) { $page = @($page) }
+        }
+        catch { throw "La resposta d'ubicacions de GLPI no és JSON vàlid: $($_.Exception.Message)" }
+        if ($page.Count -eq 0) { throw "GLPI ha retornat una pàgina d'ubicacions buida abans d'arribar al final ($rangeHeader)." }
+        if ($page.Count -ne ($rangeEnd - $rangeStart + 1)) {
+            throw "La quantitat d'ubicacions no coincideix amb Content-Range '$rangeHeader'."
+        }
+        foreach ($location in $page) { [void]$result.Add($location) }
+        $start = $rangeEnd + 1
+    }
+    return , $result
+}
+
+<#
+.SYNOPSIS
+Ordena les ubicacions en ordre jeràrquic, amb els fills després del pare.
+.PARAMETER Locations
+Registres d'ubicació de GLPI.
+.PARAMETER LocationsById
+Ubicacions indexades per ID.
+.OUTPUTS
+System.Collections.ArrayList. Ubicacions ordenades en recorregut de preordre.
+.NOTES
+Efectes laterals: cap.
+#>
+function Sort-GlpiLocations($Locations, [hashtable]$LocationsById) {
+    $childrenByParent = @{}
+    $roots = New-Object System.Collections.ArrayList
+    foreach ($location in $Locations) {
+        $parentId = [string](Get-GlpiPropertyValue $location @('locations_id'))
+        if (-not $parentId -or $parentId -eq '0' -or -not $LocationsById.ContainsKey($parentId)) {
+            [void]$roots.Add($location)
+            continue
+        }
+        if (-not $childrenByParent.ContainsKey($parentId)) {
+            $childrenByParent[$parentId] = New-Object System.Collections.ArrayList
+        }
+        [void]$childrenByParent[$parentId].Add($location)
+    }
+
+    $roots = @($roots | Sort-Object { [int](Get-GlpiPropertyValue $_ @('level')) }, { [string](Get-GlpiPropertyValue $_ @('name')) })
+    $stack = New-Object System.Collections.Stack
+    for ($i = $roots.Count - 1; $i -ge 0; $i--) { $stack.Push($roots[$i]) }
+    $visited = @{}
+    $result = New-Object System.Collections.ArrayList
+    while ($stack.Count -gt 0) {
+        $location = $stack.Pop()
+        $id = [string](Get-GlpiPropertyValue $location @('id'))
+        if (-not $id -or $visited.ContainsKey($id)) { continue }
+        $visited[$id] = $true
+        [void]$result.Add($location)
+        if ($childrenByParent.ContainsKey($id)) {
+            $children = @($childrenByParent[$id] | Sort-Object { [int](Get-GlpiPropertyValue $_ @('level')) }, { [string](Get-GlpiPropertyValue $_ @('name')) })
+            for ($i = $children.Count - 1; $i -ge 0; $i--) { $stack.Push($children[$i]) }
+        }
+    }
+    $remaining = @($Locations | Where-Object { -not $visited.ContainsKey([string](Get-GlpiPropertyValue $_ @('id'))) } |
+        Sort-Object { [int](Get-GlpiPropertyValue $_ @('level')) }, { [string](Get-GlpiPropertyValue $_ @('name')) })
+    foreach ($location in $remaining) { [void]$result.Add($location) }
+    return , $result
+}
+
+<#
+.SYNOPSIS
 Autentica a GLPI, consulta les dades de l'usuari i transforma impressores en files instal·lables.
 .OUTPUTS
-System.Collections.ArrayList. Impressores normalitzades amb ubicació, marca, IP i nom local.
+System.Collections.ArrayList. Impressores normalitzades amb detalls d'ubicació, marca, IP i nom local.
 .NOTES
-Efectes laterals: inicia i tanca una sessió API, llegeix User i Printer i registra incidències.
+Efectes laterals: inicia i tanca una sessió API, llegeix User, Location i Printer i registra incidències.
 El comentari de User és la font del codi Sharp; la ubicació de User s'utilitza per recomanar impressores.
 #>
 function Carregar-Impressores {
     $script:CodiGlpi = ''
     $script:UbicacioGlpi = ''
+    $script:IdUbicacioGlpi = ''
+    $script:UbicacionsGlpi = New-Object System.Collections.ArrayList
     $script:UsuariGlpiTrobat = $false
     $script:ConsultaUsuariGlpiFallida = $false
     if ([string]::IsNullOrWhiteSpace($GlpiBaseUrl)) { throw "Configura l'URL de l'API GLPI a 'glpi.baseUrl' o a GLPI_BASE_URL." }
@@ -664,6 +800,15 @@ function Carregar-Impressores {
         # Després d'initSession, GLPI exigeix el Session-Token a les consultes; killSession el rep
         # també al bloc finally perquè la sessió temporal no quedi oberta si una lectura falla.
         $headers['Session-Token'] = $tokenSessio
+        $locations = Get-GlpiLocations -Headers $headers
+        $locationsById = @{}
+        foreach ($location in $locations) {
+            $locationId = [string](Get-GlpiPropertyValue $location @('id'))
+            if (-not $locationId) { throw "GLPI ha retornat una ubicació sense ID." }
+            if ($locationsById.ContainsKey($locationId)) { throw "GLPI ha retornat l'ID d'ubicació duplicat '$locationId'." }
+            $locationsById[$locationId] = $location
+        }
+        $script:UbicacionsGlpi = Sort-GlpiLocations -Locations $locations -LocationsById $locationsById
         try {
             $login = $Usuari.Split('\')[-1]
             if ([string]::IsNullOrWhiteSpace($login)) { throw "No s'ha pogut determinar el nom d'usuari per consultar GLPI." }
@@ -685,9 +830,16 @@ function Carregar-Impressores {
                     $responseDetallUsuari = Invoke-GlpiGet -Uri $uriDetallUsuari -Headers $headers
                     $detallUsuari = ConvertFrom-Json -InputObject $responseDetallUsuari.Content
                     $script:CodiGlpi = ([string](Get-GlpiPropertyValue $detallUsuari @('comment'))).Trim()
-                    $ubicacioUsuari = Get-GlpiDisplayValue (Get-GlpiPropertyValue $detallUsuari @('locations_id', 'location', 'Ubicació', 'ubicacio'))
-                    $script:UbicacioGlpi = Normalitzar-Ubicacio $ubicacioUsuari
-                    if ($script:UbicacioGlpi -eq '0') { $script:UbicacioGlpi = '' }
+                    $script:IdUbicacioGlpi = Get-GlpiRelatedId $detallUsuari 'Location' @('locations_id', 'location', 'Ubicació', 'ubicacio')
+                    if ($script:IdUbicacioGlpi -and $locationsById.ContainsKey($script:IdUbicacioGlpi)) {
+                        $script:UbicacioGlpi = [string](Get-GlpiPropertyValue $locationsById[$script:IdUbicacioGlpi] @('name'))
+                    }
+                    else {
+                        $ubicacioUsuari = Get-GlpiDisplayValue (Get-GlpiPropertyValue $detallUsuari @('locations_id', 'location', 'Ubicació', 'ubicacio'))
+                        if ($ubicacioUsuari -match '\s*>\s*') { $ubicacioUsuari = ($ubicacioUsuari -split '\s*>\s*')[-1] }
+                        $script:UbicacioGlpi = Normalitzar-Ubicacio $ubicacioUsuari
+                        if ($script:UbicacioGlpi -eq '0') { $script:UbicacioGlpi = '' }
+                    }
                     break
                 }
 
@@ -708,7 +860,27 @@ function Carregar-Impressores {
         $printers = Get-GlpiPrinters -Headers $headers
         for ($i = 0; $i -lt $printers.Count; $i++) {
             $printer = $printers[$i]
-            $location = Netejar (Get-GlpiDisplayValue (Get-GlpiPropertyValue $printer @('locations_id', 'location', 'Ubicació', 'ubicacio')))
+            $printerId = Get-GlpiDisplayValue (Get-GlpiPropertyValue $printer @('id'))
+            $locationId = Get-GlpiRelatedId $printer 'Location' @('locations_id', 'location', 'Ubicació', 'ubicacio')
+            $locationRecord = $null
+            if ($locationId -and $locationId -ne '0') {
+                if (-not $locationsById.ContainsKey($locationId)) {
+                    throw "La impressora GLPI '$printerId' referencia la ubicació '$locationId', però GLPI no l'ha retornada."
+                }
+                $locationRecord = $locationsById[$locationId]
+            }
+            else {
+                $locationValue = Get-GlpiDisplayValue (Get-GlpiPropertyValue $printer @('locations_id', 'location', 'Ubicació', 'ubicacio'))
+                if ($locationValue -and $locationValue -ne '0') {
+                    throw "No s'ha pogut obtenir l'ID de la ubicació de la impressora GLPI '$printerId'."
+                }
+            }
+            $location = if ($locationRecord) { Netejar ([string](Get-GlpiPropertyValue $locationRecord @('name'))) } else { '' }
+            $locationShort = $location
+            $town = if ($locationRecord) { Netejar ([string](Get-GlpiPropertyValue $locationRecord @('town'))) } else { '' }
+            $address = if ($locationRecord) { Netejar ([string](Get-GlpiPropertyValue $locationRecord @('address'))) } else { '' }
+            $building = if ($locationRecord) { Netejar ([string](Get-GlpiPropertyValue $locationRecord @('building'))) } else { '' }
+            $room = if ($locationRecord) { Netejar ([string](Get-GlpiPropertyValue $locationRecord @('room'))) } else { '' }
             $manufacturer = Netejar (Get-GlpiDisplayValue (Get-GlpiPropertyValue $printer @('manufacturer_id', 'manufacturers_id', 'manufacturer', 'Fabricant')))
             $modelOriginal = Netejar (Get-GlpiDisplayValue (Get-GlpiPropertyValue $printer @('printermodels_id', 'printermodel_id', 'models_id', 'model', 'Model')))
             $name = Netejar (Get-GlpiDisplayValue (Get-GlpiPropertyValue $printer @('name', 'Nom')))
@@ -727,7 +899,6 @@ function Carregar-Impressores {
             $ipOk = Es-IpValida $ip
             if (-not $label) { $label = ('Impressora ' + $(if ($ipOk) { $ip } else { '' })).Trim() }
 
-            $locationShort = Normalitzar-Ubicacio $location
             $brand = Detectar-Marca ("{0} {1} {2}" -f $manufacturer, $modelOriginal, $name)
             $brandName = if ($brand) { $brand } else { $manufacturer }
             $nameParts = @($brandName, $model, $locationShort) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
@@ -735,13 +906,16 @@ function Carregar-Impressores {
             if ($notes) { $windowsName += " - $notes" }
             $windowsName = Netejar ($windowsName -replace '[\\,!]', ' ')
             if ($windowsName.Length -gt 120) { $windowsName = $windowsName.Substring(0, 120).Trim() }
-            $printerId = Get-GlpiDisplayValue (Get-GlpiPropertyValue $printer @('id'))
-
             [void]$llista.Add(@{
                 id            = $(if ($printerId) { 'G' + $printerId } else { 'G' + ($i + 1) })
                 codi          = ''
+                idUbicacio    = $locationId
                 oficina       = $location
                 oficinaCurta  = $locationShort
+                town          = $town
+                address       = $address
+                building      = $building
+                room          = $room
                 fabricant     = $manufacturer
                 ip            = $(if ($ipOk) { $ip } else { '' })
                 model         = $model
@@ -792,7 +966,9 @@ function Carregar-Impressores {
         Escriure-Registre "No s'ha trobat cap ubicació per a l'usuari a GLPI; no es recomanaran impressores."
     }
     else {
-        $coincidencies = @($llista | Where-Object { $_.instalable -and $_.oficinaCurta -ieq $script:UbicacioGlpi }).Count
+        $coincidencies = @($llista | Where-Object {
+            $_.instalable -and $(if ($script:IdUbicacioGlpi) { $_.idUbicacio -eq $script:IdUbicacioGlpi } else { $_.oficinaCurta -ieq $script:UbicacioGlpi })
+        }).Count
         if ($coincidencies -eq 0) {
             Escriure-Registre ("No hi ha impressores instal·lables a la ubicació de l'usuari '{0}'; no es recomanaran impressores." -f $script:UbicacioGlpi)
         }
@@ -1443,7 +1619,7 @@ function Esborrar-Impressora([string]$Nom) {
       <Grid Width="520" HorizontalAlignment="Center" VerticalAlignment="Center">
         <Border Background="White" CornerRadius="4" Height="32" Opacity="0.95"/>
         <TextBlock Text="&#xE721;" FontFamily="Segoe MDL2 Assets" Foreground="#616161" Margin="11,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False"/>
-        <TextBlock x:Name="txtCercaPista" Text="Cerca per seu, població, nom, model o IP..." Foreground="#8A8A8A"
+        <TextBlock x:Name="txtCercaPista" Text="Cerca per seu, població, adreça, edifici, sala, nom o IP..." Foreground="#8A8A8A"
                    Margin="34,0,30,0" VerticalAlignment="Center" IsHitTestVisible="False"/>
         <TextBox x:Name="txtCerca" Background="Transparent" BorderThickness="0" Margin="32,0,30,0"
                  VerticalAlignment="Center" FontSize="13"/>
@@ -1478,8 +1654,9 @@ function Esborrar-Impressora([string]$Nom) {
             <ListBox.ItemTemplate>
               <DataTemplate>
                 <DockPanel Width="200" Margin="6,2">
+                  <TextBlock DockPanel.Dock="Left" Text="{Binding Indicador}" Width="14" Foreground="#8A5D00" FontSize="11"/>
                   <TextBlock DockPanel.Dock="Right" Text="{Binding N}" Foreground="#616161" FontSize="11"/>
-                  <TextBlock Text="{Binding Nom}" TextTrimming="CharacterEllipsis"/>
+                  <TextBlock Text="{Binding Nom}" Margin="{Binding Indent}" TextTrimming="CharacterEllipsis"/>
                 </DockPanel>
               </DataTemplate>
             </ListBox.ItemTemplate>
@@ -1501,6 +1678,27 @@ function Esborrar-Impressora([string]$Nom) {
             <CheckBox x:Name="chkSenseIp" Content="Mostra les que no tenen IP" Margin="14,0,0,0" VerticalAlignment="Center" Foreground="#616161"/>
             <Button x:Name="btnSelVisibles" Style="{StaticResource BtnLink}" Content="Selecciona les visibles" Margin="14,0,0,0"/>
           </StackPanel>
+          <Grid DockPanel.Dock="Top" Margin="0,0,0,10">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <StackPanel Grid.Column="0" Margin="0,0,8,0">
+              <TextBlock Text="Població" Foreground="#616161" FontSize="11" Margin="0,0,0,3"/>
+              <TextBox x:Name="txtTown" Height="28" VerticalContentAlignment="Center"/>
+            </StackPanel>
+            <StackPanel Grid.Column="1" Margin="0,0,8,0">
+              <TextBlock Text="Adreça" Foreground="#616161" FontSize="11" Margin="0,0,0,3"/>
+              <TextBox x:Name="txtAddress" Height="28" VerticalContentAlignment="Center"/>
+            </StackPanel>
+            <StackPanel Grid.Column="2" Margin="0,0,8,0">
+              <TextBlock Text="SEU" Foreground="#616161" FontSize="11" Margin="0,0,0,3"/>
+              <TextBox x:Name="txtBuilding" Height="28" VerticalContentAlignment="Center"/>
+            </StackPanel>
+            <StackPanel Grid.Column="3">
+              <TextBlock Text="CPNL" Foreground="#616161" FontSize="11" Margin="0,0,0,3"/>
+              <TextBox x:Name="txtRoom" Height="28" VerticalContentAlignment="Center"/>
+            </StackPanel>
+          </Grid>
           <Border DockPanel.Dock="Bottom" Background="White" BorderBrush="#E1E1E1" BorderThickness="0,1,0,0" Margin="-24,0,-24,0" Padding="24,10">
             <DockPanel>
               <Button x:Name="btnInstallar" DockPanel.Dock="Right" Style="{StaticResource BtnPrimari}" Content="Instal·la les seleccionades" Margin="8,0,0,0"/>
@@ -1716,6 +1914,8 @@ foreach ($n in $Xaml.SelectNodes('//*[@*[local-name()="Name"]]')) {
 # ============================================================ ESTAT I DADES ==
 $script:ErrorGlpi = ''
 $script:UbicacioGlpi = ''
+$script:IdUbicacioGlpi = ''
+$script:UbicacionsGlpi = New-Object System.Collections.ArrayList
 $script:Impressores = New-Object System.Collections.ArrayList
 try { $script:Impressores = Carregar-Impressores }
 catch {
@@ -1809,6 +2009,46 @@ function Termes-Cerca([string]$Text) {
 
 <#
 .SYNOPSIS
+Comprova que els camps de detall d'ubicació coincideixin amb els filtres parcials.
+.PARAMETER Item
+Impressora normalitzada o ubicació GLPI.
+.OUTPUTS
+System.Boolean.
+.NOTES
+Efectes laterals: llegeix els quatre filtres de detall de la interfície.
+#>
+function Matches-LocationFilters($Item) {
+    foreach ($pair in @(
+        [pscustomobject]@{ Control = 'txtTown'; Field = 'town' },
+        [pscustomobject]@{ Control = 'txtAddress'; Field = 'address' },
+        [pscustomobject]@{ Control = 'txtBuilding'; Field = 'building' },
+        [pscustomobject]@{ Control = 'txtRoom'; Field = 'room' }
+    )) {
+        $needle = Normalitzar-Text ([string]$UI[$pair.Control].Text)
+        if (-not $needle) { continue }
+        $value = Normalitzar-Text ([string](Get-GlpiPropertyValue $Item @($pair.Field)))
+        if (-not $value.Contains($needle)) { return $false }
+    }
+    return $true
+}
+
+<#
+.SYNOPSIS
+Indica si una impressora és a la ubicació GLPI de l'usuari actual.
+.PARAMETER Printer
+Impressora GLPI normalitzada.
+.OUTPUTS
+System.Boolean.
+.NOTES
+Efectes laterals: cap.
+#>
+function Es-UbicacioUsuari($Printer) {
+    if ($script:IdUbicacioGlpi) { return ([string]$Printer.idUbicacio -eq [string]$script:IdUbicacioGlpi) }
+    return [bool]($script:UbicacioGlpi -and $Printer.oficinaCurta -ieq $script:UbicacioGlpi)
+}
+
+<#
+.SYNOPSIS
 Retorna el nom de presentació d'una clau de marca.
 .PARAMETER Clau
 Clau tècnica de marca.
@@ -1886,16 +2126,16 @@ Paràmetres: cap. Efectes laterals: buida i omple la col·lecció observable de 
 function Crear-Files {
     $script:Files.Clear()
     $recomanadesSharp = @($script:Impressores | Where-Object {
-        $_.instalable -and $script:UbicacioGlpi -and $_.oficinaCurta -ieq $script:UbicacioGlpi -and $_.marca -eq 'SHARP'
+        $_.instalable -and (Es-UbicacioUsuari $_) -and $_.marca -eq 'SHARP'
     })
     $recomanadesAltres = @($script:Impressores | Where-Object {
-        $_.instalable -and $script:UbicacioGlpi -and $_.oficinaCurta -ieq $script:UbicacioGlpi -and $_.marca -ne 'SHARP'
+        $_.instalable -and (Es-UbicacioUsuari $_) -and $_.marca -ne 'SHARP'
     })
     $restants = @($script:Impressores | Where-Object {
-        -not ($_.instalable -and $script:UbicacioGlpi -and $_.oficinaCurta -ieq $script:UbicacioGlpi)
+        -not ($_.instalable -and (Es-UbicacioUsuari $_))
     })
     foreach ($d in ($recomanadesSharp + $recomanadesAltres + $restants)) {
-        $recomanada = [bool]($d.instalable -and $script:UbicacioGlpi -and $d.oficinaCurta -ieq $script:UbicacioGlpi)
+        $recomanada = [bool]($d.instalable -and (Es-UbicacioUsuari $d))
         $f = [pscustomobject]@{
             Id = $d.id; Dades = $d
             Grup = $d.oficinaCurta
@@ -1912,7 +2152,8 @@ function Crear-Files {
             Estat = ''; Missatge = ''
             EstatText = ''; EstatFons = '#FFFFFF'; EstatColor = '#242424'; EstatMsg = ''; VisEstat = 'Collapsed'
             Fons = 'White'
-            Text = (Normalitzar-Text (@($d.oficina, $d.oficinaCurta, $d.fabricant, $d.ip, $d.model, $d.modelOriginal,
+            Text = (Normalitzar-Text (@($d.oficina, $d.oficinaCurta, $d.town, $d.address, $d.building, $d.room,
+                    $d.fabricant, $d.ip, $d.model, $d.modelOriginal,
                     $d.nomGlpi, $d.serial, $d.notes, $d.etiqueta, $d.nomImpressora, $d.marca, 'cnl cpnl') -join ' '))
         }
         if (-not $d.marca -and -not $d.instalable) { $f.MarcaNom = 'Desconeguda' }
@@ -1956,7 +2197,10 @@ $script:VistaImp.GroupDescriptions.Add((New-Object System.Windows.Data.PropertyG
 $script:VistaImp.Filter = [Predicate[object]]{
     param($f)
     if (-not $UI.chkSenseIp.IsChecked -and -not $f.Dades.instalable) { return $false }
-    if ($script:Ubicacio -and $f.Dades.oficinaCurta -ne $script:Ubicacio) { return $false }
+    if ($script:Ubicacio -eq '__sense_ubicacio__' -and $f.Dades.idUbicacio) { return $false }
+    if ($script:Ubicacio -and $script:Ubicacio -ne '__sense_ubicacio__' -and
+        [string]$f.Dades.idUbicacio -ne [string]$script:Ubicacio) { return $false }
+    if (-not (Matches-LocationFilters $f.Dades)) { return $false }
     $mf = [string]$UI.cbMarca.SelectedValue
     if ($mf -and (Marca-Efectiva $f) -ne $mf) { return $false }
     if ($UI.chkAmaga.IsChecked -and $f.Installada -and -not $f.Estat) { return $false }
@@ -2070,27 +2314,48 @@ function Pintar {
 
 <#
 .SYNOPSIS
-Construeix la llista lateral d'ubicacions, amb la ubicació de l'usuari al davant.
+Construeix la llista jeràrquica d'ubicacions, destacant la ubicació de l'usuari.
 .OUTPUTS
 Cap.
 .NOTES
 Paràmetres: cap. Efectes laterals: reemplaça l'origen de dades del ListBox d'ubicacions.
 #>
 function Pintar-Ubicacions {
-    $grups = $script:Files | Where-Object { $_.Dades.instalable -or $UI.chkSenseIp.IsChecked } |
-        Group-Object { $(if ($_.Dades.oficinaCurta) { $_.Dades.oficinaCurta } else { '(sense ubicació)' }) } | Sort-Object Name
+    $comptadors = @{}
+    $filesComptables = @($script:Files | Where-Object {
+        ($_.Dades.instalable -or $UI.chkSenseIp.IsChecked) -and (Matches-LocationFilters $_.Dades)
+    })
+    foreach ($fila in $filesComptables) {
+        $id = [string]$fila.Dades.idUbicacio
+        if (-not $id) { continue }
+        if (-not $comptadors.ContainsKey($id)) { $comptadors[$id] = 0 }
+        $comptadors[$id]++
+    }
     $items = New-Object System.Collections.ArrayList
     [void]$items.Add([pscustomobject]@{ Nom = 'Totes'; N = ''; Valor = '' })
-    if ($script:UbicacioGlpi) {
-        $nUbicacio = 0
-        foreach ($g in $grups) { if ($g.Name -ieq $script:UbicacioGlpi) { $nUbicacio = $g.Count; break } }
-        [void]$items.Add([pscustomobject]@{ Nom = ('★ ' + $script:UbicacioGlpi); N = $nUbicacio; Valor = $script:UbicacioGlpi })
+    foreach ($location in $script:UbicacionsGlpi) {
+        $name = Netejar ([string](Get-GlpiPropertyValue $location @('name')))
+        if (-not $name -or $name -ieq 'CPNL' -or -not (Matches-LocationFilters $location)) { continue }
+        $id = [string](Get-GlpiPropertyValue $location @('id'))
+        $level = [int](Get-GlpiPropertyValue $location @('level'))
+        $indent = [Math]::Max(0, $level - 2) * 12
+        $isUserLocation = $false
+        if ($script:IdUbicacioGlpi) { $isUserLocation = ($id -eq [string]$script:IdUbicacioGlpi) }
+        elseif ($script:UbicacioGlpi) { $isUserLocation = ($name -ieq $script:UbicacioGlpi) }
+        $count = if ($comptadors.ContainsKey($id)) { $comptadors[$id] } else { 0 }
+        if ($count -eq 0) { continue }
+        [void]$items.Add([pscustomobject]@{
+            Nom = $name; N = $count; Valor = $id
+            Indicador = $(if ($isUserLocation) { '★' } else { '' })
+            Indent = [System.Windows.Thickness]::new($indent, 0, 0, 0)
+        })
     }
-    foreach ($g in $grups) {
-        if ($script:UbicacioGlpi -and $g.Name -ieq $script:UbicacioGlpi) { continue }
-        [void]$items.Add([pscustomobject]@{ Nom = $g.Name; N = $g.Count; Valor = $g.Name })
-    }
+    $selectedLocation = $script:Ubicacio
     $UI.lbUbicacions.ItemsSource = $items
+    if ($selectedLocation) {
+        $selectedItem = $items | Where-Object { $_.Valor -eq $selectedLocation } | Select-Object -First 1
+        $UI.lbUbicacions.SelectedItem = $(if ($selectedItem) { $selectedItem } else { $items[0] })
+    }
 }
 
 <#
@@ -2147,7 +2412,7 @@ function Canviar-Vista([string]$V) {
     $UI.txtCerca.IsEnabled = ($V -ne 'controladors')
     $UI.txtCerca.Text = $(if ($V -eq 'controladors') { '' } else { $script:Cerca[$V] })
     $UI.txtCercaPista.Text = switch ($V) {
-        'afegir' { 'Cerca per ubicació, nom, model o IP...' }
+        'afegir' { 'Cerca per seu, població, adreça, edifici, sala, nom o IP...' }
         'installades' { 'Cerca entre les impressores instal·lades...' }
         default { "La cerca no s'aplica als controladors" }
     }
@@ -2377,6 +2642,11 @@ $UI.txtCerca.Add_TextChanged({
     if ($script:Vista -ne 'controladors') { $script:Cerca[$script:Vista] = $UI.txtCerca.Text }
     Pintar
 })
+$filterTextChanged = { Pintar-Ubicacions; Pintar }
+$UI.txtTown.Add_TextChanged($filterTextChanged)
+$UI.txtAddress.Add_TextChanged($filterTextChanged)
+$UI.txtBuilding.Add_TextChanged($filterTextChanged)
+$UI.txtRoom.Add_TextChanged($filterTextChanged)
 $UI.txtCerca.Add_KeyDown({ param($s, $e) if ($e.Key -eq 'Escape') { $UI.txtCerca.Text = '' } })
 $UI.btnNetejaCerca.Add_Click({ $UI.txtCerca.Text = ''; $UI.txtCerca.Focus() })
 
